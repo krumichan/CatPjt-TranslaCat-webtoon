@@ -1,4 +1,4 @@
-import { UUID } from "./contracts.js";
+import { UUID } from "../jobs/model.js";
 
 const text = { type: "string" };
 const integer = { type: "integer" };

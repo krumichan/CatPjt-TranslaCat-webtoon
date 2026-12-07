@@ -1,7 +1,7 @@
 import { DeleteObjectsCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
 import type { S3Client } from "@aws-sdk/client-s3";
-import type { AssetKind, AssetStorage } from "./assets.js";
-import { MAX_IMAGE, MAX_UPLOAD, MIB, UUID } from "./contracts.js";
+import type { AssetKind, AssetStorage } from "../../jobs/ports.js";
+import { MAX_IMAGE, MAX_UPLOAD, MIB, UUID } from "../../jobs/model.js";
 
 const PREFIX = "webtoon/v1/";
 
@@ -19,16 +19,20 @@ export class R2Assets implements AssetStorage {
 
   /** 種類別のバイト上限内でだけ非公開オブジェクトを読み取る。 */
   async read(job: string, object: string, kind: AssetKind): Promise<Buffer> {
+    // 取得前に用途別の上限を決める。結果 JSON に画像やアップロードと同じ容量を許可しない。
     const limit = kind === "upload" ? MAX_UPLOAD : kind === "original" ? MAX_IMAGE : 2 * MIB;
     const response = await this.client.send(new GetObjectCommand({
       Bucket: this.bucket, Key: objectKey(job, object, kind),
     }), { abortSignal: AbortSignal.timeout(30_000) });
     if (!response.Body) throw new Error("R2 response body is unavailable");
+
+    // 長さが不明または上限外の応答を先に閉じ、読み始めた応答にも実測の上限を適用する。
     const stream = response.Body.transformToWebStream();
     if (response.ContentLength === undefined || response.ContentLength > limit) {
       await stream.cancel();
       throw new Error("Invalid R2 object length");
     }
+
     const reader = stream.getReader();
     const chunks: Uint8Array[] = [];
     let size = 0;
@@ -36,13 +40,16 @@ export class R2Assets implements AssetStorage {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+
         size += value.length;
         if (size > limit) {
           await reader.cancel();
           throw new Error("R2 object exceeded its storage limit");
         }
+
         chunks.push(value);
       }
+      // 短く途切れた応答も拒否し、後続のハッシュ検査やデコードに完全な原本だけを渡す。
       if (size !== response.ContentLength) throw new Error("Incomplete R2 object");
       return Buffer.concat(chunks, size);
     } finally {

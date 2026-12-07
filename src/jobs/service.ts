@@ -1,14 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { hash, readResult, type AssetStorage, Tickets } from "./assets.js";
-import {
-  DAY, HttpFailure, IDENTIFIER, IMAGE_TYPES, LANGUAGES, MAX_IMAGE, MAX_PAGES, MAX_UPLOAD, MINUTE, record, UUID,
-} from "./contracts.js";
-import type { Input, Job, JobStatus, Page, PageState, SourceKind } from "./contracts.js";
-import { EpisodeLinks } from "./input.js";
-import { Repository, type AccountTransaction, type DeletionOperation } from "./repository.js";
+import { hash, readResult } from "./asset-content.js";
+import { DAY, JobFailure, IDENTIFIER, IMAGE_TYPES, LANGUAGES, MAX_IMAGE, MAX_PAGES, MAX_UPLOAD, MINUTE, record, UUID } from "./model.js";
+import type { Input, Job, JobStatus, Page, PageState, SourceKind } from "./model.js";
+import { ACTIVE_TTL, RESULT_TTL } from "./policy.js";
+import type { AccountTransaction, DeletionOperation, JobStore } from "./job-store.js";
+import type { AssetStorage, AssetTickets, EpisodeSource } from "./ports.js";
 
-export const RESULT_TTL = 7 * DAY;
-const ACTIVE_TTL = 4 * 60 * MINUTE;
 const OPEN_LIMIT = 5;
 const OPEN_STATES = new Set<JobStatus>(["AWAITING_UPLOAD", "PREPARING", "READY", "QUEUED", "RUNNING"]);
 type Action = "prepare" | "start" | "cancel" | "retry";
@@ -18,15 +15,19 @@ type Declaration = Omit<Input, "objectId" | "sha256">;
 /** ログイン中の所有者、署名付き原本、入力・実行状態を既存 REST DTO へ接続する。 */
 export class Jobs {
   constructor(
-    private readonly repo: Repository,
+    private readonly repo: JobStore,
     private readonly assets: AssetStorage,
-    private readonly tickets: Tickets,
-    private readonly links: EpisodeLinks,
+    private readonly tickets: AssetTickets,
+    private readonly links: EpisodeSource,
     private readonly now = Date.now,
   ) {}
 
-  /** 入力を検証して下書きを作成する。許可リンクだけは準備を同時に予約する。 */
+  /**
+   * 所有者と再送キーを受け付け、検証済みの入力でジョブを作成する。
+   * 同じ入力の再送は既存ジョブを返す。リンクは準備を予約し、ファイルはアップロード待ちにする。
+   */
   async create(owner: string, key: string, body: unknown) {
+    // 受付枠を使う前に言語方向と入力形式を確定し、形式に応じた宣言の検証へ進む。
     const source = record(record(body).source);
     const { sourceLanguage, targetLanguage } = record(body);
     const kind = source.kind;
@@ -42,6 +43,8 @@ export class Jobs {
       const time = this.now();
       const previous = await tx.replay("create", key, digest);
       if (previous) return this.view(await this.active(tx, previous, time), time);
+
+      // 再送は新規枠を消費しない。新規時だけ上限を確認し、ジョブと再送情報を同時に記録する。
       await this.requireSlot(tx, time);
 
       const job: Job = {
@@ -65,20 +68,26 @@ export class Jobs {
     });
   }
 
-  /** 準備・開始・取消・再試行を一つのロックと冪等キーで確定する。 */
+  /**
+   * 所有者のジョブに対する準備・開始・取消・再試行を、アクション別の再送キーで確定する。
+   * 開始・再試行はページ選択とリビジョンを受け取り、変更または再送後の公開状態を返す。
+   */
   async change(owner: string, id: string, action: Action, key: string, body: unknown) {
+    // 選択が必要なアクションだけ本文を解釈し、ジョブ ID と選択を再送判定に含める。
     const selection = action === "start" || action === "retry" ? readSelection(body) : undefined;
     const digest = hash(JSON.stringify([id, selection]));
     return this.repo.account(owner, {}, async (tx) => {
       const time = this.now();
       const job = await this.active(tx, id, time);
+      // 所有者と期限を確認した後に再送を扱い、一致する再送では状態を再度変更しない。
       if (await tx.replay(action, key, digest)) return this.view(job, time);
 
-      // 成功した状態変更にだけ受理キーを記録する。
+      // 初回の操作だけ状態を変える。変更の成功後にリビジョンと受理キーを同じトランザクションで保存する。
       if (action === "prepare") this.prepare(job, time);
       else if (action === "cancel") this.cancel(job, time);
       else if (action === "start") this.start(job, selection!, time);
       else await this.retry(tx, job, selection!, time);
+
       job.revision += 1;
       await tx.save(job);
       await tx.remember(action, key, digest, id);
@@ -94,6 +103,7 @@ export class Jobs {
       const page = job.pages.find((item) => item.id === pageId);
       if (!page) throw missing();
 
+      // 所有者とページを確認した後だけ、ジョブの期限より長く使えない原本 URL と確定済み OCR 結果を返す。
       const expires = Math.min(job.expiresAt, time + 5 * MINUTE);
       const result = page.resultObject ? await readResult(this.assets, id, page.resultObject) : undefined;
       return {
@@ -128,6 +138,8 @@ export class Jobs {
       const input = uploadInput(job, object, type);
       if (input.sha256 && input.sha256 !== sha256) throw conflict("UPLOAD_CONTENT_MISMATCH");
       if (input.sha256 === sha256) return;
+
+      // 同じ内容なら完了済みとして応答し、初回は原本を保存してからハッシュを確定する。
       await this.assets.write(id, object, "upload", bytes);
       input.sha256 = sha256;
       await tx.save(job);
@@ -137,6 +149,7 @@ export class Jobs {
   /** 現在も有効な署名付き原本を、セッションを要求せずに返す。 */
   async original(id: string, object: string, query: Record<string, unknown>) {
     this.tickets.verify("GET", id, object, query, this.now());
+    // 署名で照会を絞った後、所有者ロック内でチケットとジョブの期限を確認する。退会済みの所有者はロック取得時に拒否される。
     const owner = await this.repo.ownerOf(id);
     return this.repo.account(owner, {}, async (tx) => {
       const time = this.now();
@@ -144,8 +157,10 @@ export class Jobs {
       const job = await this.active(tx, id, time);
       const page = job.pages.find((item) => item.objectId === object && item.image);
       if (!page?.image) throw missing();
+
+      // 保存時のハッシュに一致した原本だけを MIME 型と一緒に返す。破損は未存在と区別する。
       const bytes = await this.assets.read(id, object, "original");
-      if (hash(bytes) !== page.sha256) throw new HttpFailure(503, "TEMPORARILY_UNAVAILABLE");
+      if (hash(bytes) !== page.sha256) throw new JobFailure("unavailable", "TEMPORARILY_UNAVAILABLE");
       return { type: page.image.contentType, bytes };
     });
   }
@@ -158,6 +173,7 @@ export class Jobs {
             tx.deletion.requestedAtUtc !== operation.requestedAtUtc) throw conflict("IDEMPOTENCY_CONFLICT");
         return;
       }
+
       await tx.close(this.now(), operation);
     });
   }
@@ -173,13 +189,13 @@ export class Jobs {
   // 所有者照合後にだけ有効期限を通知する。
   private async active(tx: AccountTransaction, id: string, time: number): Promise<Job> {
     const job = await tx.job(id);
-    if (job.status === "EXPIRED" || job.expiresAt <= time) throw new HttpFailure(410, "JOB_EXPIRED");
+    if (job.status === "EXPIRED" || job.expiresAt <= time) throw new JobFailure("expired", "JOB_EXPIRED");
     return job;
   }
 
   // 開いているジョブ数を、作成または再試行と同じアカウントロックで制限する。
   private async requireSlot(tx: AccountTransaction, time: number): Promise<void> {
-    if (await tx.openJobs(time) >= OPEN_LIMIT) throw new HttpFailure(429, "QUOTA_EXCEEDED");
+    if (await tx.openJobs(time) >= OPEN_LIMIT) throw new JobFailure("quota", "QUOTA_EXCEEDED");
   }
 
   // 全ファイルが確定した後だけ非同期準備を許可する。
@@ -188,6 +204,8 @@ export class Jobs {
     if (job.inputs.some((input) => !input.sha256)) {
       throw conflict(time >= job.uploadExpiresAt ? "UPLOAD_TICKET_EXPIRED" : "UPLOAD_INCOMPLETE");
     }
+
+    // 全宣言の保存確認が済んでから予定時刻を入れ、ワーカーに不足ファイルを処理させない。
     job.status = "PREPARING";
     job.workAt = time;
   }
@@ -195,6 +213,8 @@ export class Jobs {
   // 選ばれたページに新しい連番を設定し、残りを公開リストから外す。
   private start(job: Job, request: Selection, time: number): void {
     if (job.status !== "READY") throw conflict("STATE_CONFLICT");
+
+    // リビジョンと所属ページを先に照合し、選択順を確定してからキューに載せる。
     job.pages = select(job, request).map((page, order) => ({ ...page, order }));
     job.status = "QUEUED";
     job.workAt = time;
@@ -204,12 +224,15 @@ export class Jobs {
   // 既に確定した成果を保持し、以後のワーカーによる書き戻しを止める。
   private cancel(job: Job, time: number): void {
     if (!OPEN_STATES.has(job.status)) throw conflict("STATE_CONFLICT");
+
     job.status = "CANCELLED";
     job.workAt = null;
     job.prepareLease = undefined;
     job.expiresAt = time + RESULT_TTL;
+    // スケジュールを閉じた後、未完了の実行権だけ無効にする。既に確定した OCR 結果は残す。
     for (const page of job.pages) {
       if (page.state !== "PENDING" && page.state !== "RUNNING") continue;
+
       page.state = "CANCELLED";
       page.lease = undefined;
       page.leaseUntil = undefined;
@@ -219,10 +242,13 @@ export class Jobs {
   // 失敗した選択ページだけを戻し、成功済みページと順序を維持する。
   private async retry(tx: AccountTransaction, job: Job, request: Selection, time: number): Promise<void> {
     if (job.status !== "FAILED" && job.status !== "PARTIAL_FAILED") throw conflict("STATE_CONFLICT");
+
     const pages = select(job, request);
     if (pages.some((page) => page.state !== "FAILED" || !page.failure?.retryable)) {
       throw invalid("INVALID_SELECTION");
     }
+
+    // 選択全体の再試行可否と枠を確認してから状態を戻し、一部のページだけ先に更新されることを防ぐ。
     await this.requireSlot(tx, time);
     for (const page of pages) {
       page.state = "PENDING";
@@ -243,6 +269,7 @@ export class Jobs {
       CANCELLED: "cancelled",
     };
     for (const page of job.pages) counts[keys[page.state]] += 1;
+    // 現在もアップロード待ちで期限内の場合だけ URL を発行し、状態を進めた後は書き込み先を案内しない。
     const uploads = job.status === "AWAITING_UPLOAD" && job.uploadExpiresAt > time
       ? job.inputs.map((input) => ({
         clientFileId: input.clientFileId, method: "PUT",
@@ -263,13 +290,17 @@ function readDeclarations(kind: SourceKind, source: Record<string, unknown>): De
     if (source.files != null || source.archive != null) throw invalid("INVALID_REQUEST");
     return [];
   }
+
   const zip = kind === "ZIP";
   if (source.url != null || (zip && (source.archive == null || source.files != null)) ||
       (!zip && (source.archive != null || !Array.isArray(source.files) || source.files.length === 0))) {
     throw invalid("INVALID_REQUEST");
   }
+
   const declarations = zip ? [source.archive] : source.files as unknown[];
   if (declarations.length > MAX_PAGES) throw limitExceeded();
+
+  // 個別検証後に ID の重複と合計サイズを照合する。一件ずつ有効でも同じ宣言を二度使うことはできない。
   const files = declarations.map((value) => declaration(value, zip));
   if (new Set(files.map((file) => file.clientFileId)).size !== files.length) throw invalid("INVALID_REQUEST");
   if (files.reduce((sum, file) => sum + file.sizeBytes, 0) > MAX_UPLOAD) throw limitExceeded();
@@ -280,15 +311,32 @@ function readDeclarations(kind: SourceKind, source: Record<string, unknown>): De
 function declaration(input: unknown, zip: boolean): Declaration {
   const { clientFileId, fileName, contentType, sizeBytes } = record(input);
   if (typeof clientFileId !== "string" || !IDENTIFIER.test(clientFileId)) throw invalid("INVALID_REQUEST");
-  if (typeof fileName !== "string" || !fileName.trim() || fileName.length > 255 ||
-      fileName === "." || fileName === ".." || /[\u0000-\u001f\u007f-\u009f/\\:]/.test(fileName)) {
+
+  // 表示用の名前は空欄、特殊なパス要素、区切り文字を拒否する。保存先のパスには使わない。
+  if (
+    typeof fileName !== "string" ||
+    !fileName.trim() ||
+    fileName.length > 255 ||
+    fileName === "." ||
+    fileName === ".." ||
+    /[\u0000-\u001f\u007f-\u009f/\\:]/.test(fileName)
+  ) {
     throw invalid("INVALID_FILE_NAME");
   }
-  if (typeof contentType !== "string" || (zip ? contentType !== "application/zip" : !IMAGE_TYPES.has(contentType))) {
-    throw new HttpFailure(415, "UNSUPPORTED_MEDIA_TYPE");
+
+  // 入力方式ごとに許可する形式とサイズが異なる。認めた宣言だけを後続のアップロードに引き継ぐ。
+  if (
+    typeof contentType !== "string" ||
+    (zip ? contentType !== "application/zip" : !IMAGE_TYPES.has(contentType))
+  ) {
+    throw new JobFailure("unsupportedMedia", "UNSUPPORTED_MEDIA_TYPE");
   }
-  if (typeof sizeBytes !== "number" || !Number.isSafeInteger(sizeBytes) ||
-      sizeBytes < 1 || sizeBytes > (zip ? MAX_UPLOAD : MAX_IMAGE)) throw limitExceeded();
+  if (
+    typeof sizeBytes !== "number" ||
+    !Number.isSafeInteger(sizeBytes) ||
+    sizeBytes < 1 ||
+    sizeBytes > (zip ? MAX_UPLOAD : MAX_IMAGE)
+  ) throw limitExceeded();
   return { clientFileId, fileName, contentType, sizeBytes };
 }
 
@@ -298,6 +346,8 @@ function readSelection(body: unknown): Selection {
   if (!Array.isArray(pageIds) || pageIds.length === 0 || pageIds.length > MAX_PAGES ||
       pageIds.some((id) => typeof id !== "string" || !UUID.test(id)) ||
       typeof revision !== "number" || !Number.isSafeInteger(revision)) throw invalid("INVALID_SELECTION");
+
+  // UUID の大小文字を揃えてから重複を確認し、同じページを異なる表記で選べないようにする。
   const normalized = (pageIds as string[]).map((id) => id.toLowerCase());
   if (new Set(normalized).size !== normalized.length) throw invalid("INVALID_SELECTION");
   return { pageIds: normalized, revision };
@@ -306,6 +356,8 @@ function readSelection(body: unknown): Selection {
 // 古いスナップショットや別ジョブのページを使う選択を拒否する。
 function select(job: Job, request: Selection): Page[] {
   if (job.revision !== request.revision) throw conflict("STALE_REVISION");
+
+  // 現在のジョブのページだけを引き、要求された順序のまま実行側へ渡す。
   const pages = new Map(job.pages.map((page) => [page.id, page]));
   return request.pageIds.map((id) => {
     const page = pages.get(id);
@@ -317,9 +369,11 @@ function select(job: Job, request: Selection): Page[] {
 // 署名済みアップロードオブジェクトをその宣言と照合する。
 function uploadInput(job: Job, id: string, type: string | undefined): Input {
   if (job.status !== "AWAITING_UPLOAD") throw conflict("STATE_CONFLICT");
+
+  // アップロードできる期間に限り、対象 ID と宣言された形式を照合する。
   const input = job.inputs.find((item) => item.objectId === id);
   if (!input) throw missing();
-  if (type !== input.contentType) throw new HttpFailure(415, "UNSUPPORTED_MEDIA_TYPE");
+  if (type !== input.contentType) throw new JobFailure("unsupportedMedia", "UNSUPPORTED_MEDIA_TYPE");
   return input;
 }
 
@@ -330,8 +384,10 @@ async function readUpload(body: AsyncIterable<Buffer>, expected: number): Promis
   for await (const part of body) {
     length += part.length;
     if (length > expected) throw invalid("UPLOAD_CONTENT_MISMATCH");
+
     parts.push(part);
   }
+  // 受信中に超過を拒否した上で、不足も確認する。宣言どおりの本文だけを保存に渡す。
   if (length !== expected) throw invalid("UPLOAD_CONTENT_MISMATCH");
   return Buffer.concat(parts, length);
 }
@@ -339,7 +395,7 @@ async function readUpload(body: AsyncIterable<Buffer>, expected: number): Promis
 const summary = (page: Page) =>
   ({ pageId: page.id, order: page.order, state: page.state, fileName: page.fileName, failure: page.failure });
 const iso = (epoch: number) => new Date(epoch).toISOString();
-const invalid = (code: string) => new HttpFailure(400, code);
-const conflict = (code: string) => new HttpFailure(409, code);
-const missing = () => new HttpFailure(404, "NOT_FOUND");
-const limitExceeded = () => new HttpFailure(413, "INPUT_LIMIT_EXCEEDED");
+const invalid = (code: string) => new JobFailure("invalid", code);
+const conflict = (code: string) => new JobFailure("conflict", code);
+const missing = () => new JobFailure("missing", "NOT_FOUND");
+const limitExceeded = () => new JobFailure("limit", "INPUT_LIMIT_EXCEEDED");

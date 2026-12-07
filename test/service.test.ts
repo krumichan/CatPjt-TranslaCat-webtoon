@@ -3,14 +3,17 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import mysql from "mysql2/promise";
-import { createApp, gatewayPrincipal } from "../src/app.js";
-import { PrivateAssets, Tickets, type AssetStorage } from "../src/assets.js";
-import { JOBS, MINUTE } from "../src/contracts.js";
-import { EpisodeLinks, MIMI_EPISODE } from "../src/input.js";
-import { Jobs } from "../src/jobs.js";
-import { OcrClient } from "../src/ocr.js";
-import { Repository } from "../src/repository.js";
-import { Worker } from "../src/worker.js";
+import { createApp } from "../src/app.js";
+import { gatewayPrincipal } from "../src/http/auth.js";
+import { PrivateAssets } from "../src/adapters/storage/private-assets.js";
+import { Tickets } from "../src/assets/tickets.js";
+import type { AssetStorage } from "../src/jobs/ports.js";
+import { JOBS, MINUTE } from "../src/jobs/model.js";
+import { EpisodeLinks, MIMI_EPISODE } from "../src/adapters/http/episode-links.js";
+import { Jobs } from "../src/jobs/service.js";
+import { OcrClient } from "../src/adapters/http/ocr-client.js";
+import { Repository } from "../src/adapters/mysql/job-store.js";
+import { Worker } from "../src/jobs/worker.js";
 import { mockOcr, png, zip } from "./fixture.js";
 
 const ACCOUNT = "9101";
@@ -52,6 +55,7 @@ before(async () => {
     /** Simulate one storage-side delete failure while SQL keeps the durable cleanup reservation. */
     async removeJob(id) {
       if (cleanupFailure) throw new Error("synthetic storage deletion failure");
+
       await filesystem.removeJob(id);
     },
   };
@@ -97,6 +101,8 @@ test("standalone listener exposes readiness and authenticates a representative R
   const ready = await fetch(new URL("/health/ready", listening));
   assert.equal(ready.status, 200);
   assert.deepEqual(await ready.json(), { status: "ready" });
+
+  // 準備確認の後で認証なしと別の所有者を順に試し、両者が異なる公開結果になることを確かめる。
   const denied = await fetch(new URL(`${JOBS}/00000000-0000-0000-0000-000000000001`, listening));
   assert.equal(denied.status, 401);
   const missing = await fetch(new URL(`${JOBS}/00000000-0000-0000-0000-000000000001`, listening), {
@@ -118,6 +124,8 @@ test("ZIP order, owner isolation, OCR partial failure, selective retry and expir
   const path = `${JOBS}/${created.jobId}`;
   assert.equal((await app.inject({ url: path, headers: auth(OTHER) })).statusCode, 404);
   assert.equal((await app.inject({ url: path, headers: { "x-webtoon-principal": ACCOUNT } })).statusCode, 401);
+
+  // 所有者を検証した後に、署名付きアップロードが認める入力境界を確認する。
   const ticket = created.uploads![0]!;
   const preflight = await app.inject({
     method: "OPTIONS", url: ticket.url, headers: { origin: FRONTEND, "access-control-request-method": "PUT" },
@@ -210,6 +218,8 @@ test("approved link maintains DOM order and cancellation prevents a late result"
     paused.resume();
     await processing;
   }
+
+  // OCR が実際に戻った後で、遅延結果の非公開と残りページの取消を両方確認する。
   assert.deepEqual((await get(path)).pages.map((page) => page.state), ["CANCELLED", "CANCELLED"]);
   const page = (await app.inject({ url: `${path}/pages/${ready.pages[0]!.pageId}`, headers: auth(ACCOUNT) })).json().body;
   assert.deepEqual(page.segments, []);
@@ -250,6 +260,8 @@ test("file preparation checks the uploaded image and account deletion revokes ti
   assert.equal((await app.inject({ url: page.originalURL })).statusCode, 404);
   const lifecycleHeaders = { "x-webtoon-lifecycle-key": LIFECYCLE };
   assert.equal((await app.inject({ url: query, headers: lifecycleHeaders })).json().body.complete, false);
+
+  // 掃除が途中で失敗しても原本の閲覧は閉じたままにし、次回の実行で完了させる。
   cleanupFailure = true;
   let failures = 0;
   await worker.cleanup(() => { failures += 1; });

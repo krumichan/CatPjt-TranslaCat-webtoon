@@ -92,12 +92,24 @@ export async function mockOcr() {
     seen, temporarilyFail,
     url: new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}`),
     peak: () => peak,
-    /** 一回の呼び出しが開始した時にテストから取り消せる状態にする。 */
+    /**
+     * 次の OCR 応答を保留し、受信を待つ entered と解除する resume を返す。
+     * テストは受信後に取消を実行でき、OCR の完了が先行する競合を避けられる。
+     */
     pause() {
       let release!: () => void;
+
+      // 通知と保留を両方設定してから、テストが使う開始通知と解除操作を公開する。
       const entered = new Promise<void>((resolve) => { reportRequest = resolve; });
       hold = new Promise<void>((resolve) => { release = resolve; });
-      return { entered, resume: () => { hold = undefined; reportRequest = undefined; release(); } };
+      return {
+        entered,
+        resume: () => {
+          hold = undefined;
+          reportRequest = undefined;
+          release();
+        }
+      };
     },
     /** テスト専用のループバックサーバーを終了する。 */
     async close() {

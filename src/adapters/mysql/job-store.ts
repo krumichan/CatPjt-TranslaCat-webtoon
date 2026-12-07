@@ -53,7 +53,7 @@ export class Repository implements JobStore {
   }
 
   /**
-   * 署名検査済みのジョブ ID から、次にロックするアカウントを返す。見つからなければ 未取得を返す。
+   * 検証済みのジョブ ID から後でロックする所有者を返す。対象が無い場合は NOT_FOUND で失敗する。
    * この検索はロックを取らないため、操作を許可する側はトランザクション内で状態を再確認する。
    */
   async ownerOf(id: string): Promise<string> {
@@ -93,7 +93,7 @@ class MysqlAccountTransaction implements AccountTransaction {
 
   /**
    * このトランザクションの所有者に属するジョブの行をロックして復元する。
-   * 行または状態 JSON が無ければ 未取得として失敗し、読み出した状態は呼び出し元の更新判断に使う。
+   * 行や状態 JSON が無い場合は NOT_FOUND で失敗する。返す状態は同じ所有者の更新判断に使える。
    */
   async job(id: string): Promise<Job> {
     const [[row]] = await this.connection.execute<StateRow[]>(
@@ -133,7 +133,7 @@ class MysqlAccountTransaction implements AccountTransaction {
 
   /**
    * 所有者と操作で絞った再送キーをロックして調べる。未登録なら undefined、同じ入力なら元のジョブ ID を返す。
-   * 保存済みのダイジェストと異なれば 競合として失敗し、呼び出し元による二重実行を防ぐ。
+   * 登録済みキーのダイジェストが異なる場合は IDEMPOTENCY_CONFLICT で失敗し、二重実行を防ぐ。
    */
   async replay(operation: string, key: string, digest: string): Promise<string | undefined> {
     const [[row]] = await this.connection.execute<ReplayRow[]>(

@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { hash, type AssetStorage } from "./assets.js";
-import { HttpFailure, MINUTE, WorkFailure } from "./contracts.js";
-import type { EngineResult, Failure, ImageInfo, Job, Page } from "./contracts.js";
-import { EpisodeLinks, imageInfo, MAX_EPISODE_PIXELS, prepareInput } from "./input.js";
-import { RESULT_TTL } from "./jobs.js";
-import type { PageOcr } from "./ocr.js";
-import { Repository } from "./repository.js";
+import { hash } from "./asset-content.js";
+import { JobFailure, MINUTE, WorkFailure } from "./model.js";
+import type { EngineResult, Failure, ImageInfo, Job, Page } from "./model.js";
+import { imageInfo, MAX_EPISODE_PIXELS, prepareInput } from "./input.js";
+import { RESULT_TTL } from "./policy.js";
+import type { AssetStorage, EpisodeSource, PageOcr } from "./ports.js";
+import type { JobStore } from "./job-store.js";
 
 const ATTEMPT_LIMIT = 3;
 const LEASE_DURATION = 2 * MINUTE;
@@ -18,26 +18,35 @@ export class Worker {
   private running = false;
 
   constructor(
-    private readonly repo: Repository,
+    private readonly repo: JobStore,
     private readonly assets: AssetStorage,
-    private readonly links: EpisodeLinks,
+    private readonly links: EpisodeSource,
     private readonly ocr: PageOcr,
     private readonly now = Date.now,
   ) {}
 
-  /** 現在の一件が終わるまで次の OCR を開始しない。複数のタイマー呼び出しを吸収する。 */
+  /**
+   * タイマーが渡す終了信号を受け、準備またはページ OCR を一件だけ進める。
+   * 別の tick が処理中、終了済み、実行権がない場合は外部 I/O を開始しない。
+   * 処理が失敗しても実行中の参照を片付け、次回の tick に持ち越さない。
+   */
   async tick(signal: AbortSignal): Promise<void> {
     if (this.running || signal.aborted) return;
+
+    // 実行権取得の await より先に印を付け、重複タイマーで二件を取得しない。
     this.running = true;
     try {
       const claim = await this.claim();
       if (!claim) return;
+
+      // ワーカー停止と所有者による取消のどちらでも、同じ上流 I/O へ中断を伝える。
       const abort = new AbortController();
       this.active = { claim, abort };
       const combined = AbortSignal.any([signal, abort.signal]);
       if (claim.page) await this.page(claim, claim.page, combined);
       else await this.prepare(claim, combined);
     } finally {
+      // 完了・例外の両方で、終了した実行権へ後続の取消を送らないようにする。
       this.active = undefined;
       this.running = false;
     }
@@ -47,7 +56,13 @@ export class Worker {
   interrupt(match: { jobId: string } | { owner: string }): void {
     const active = this.active;
     if (!active) return;
-    if ("jobId" in match ? active.claim.job.id === match.jobId : active.claim.job.owner === match.owner) {
+
+    // 操作によってジョブ単位またはアカウント単位で一致を調べ、無関係な実行は継続する。
+    if (
+      "jobId" in match
+        ? active.claim.job.id === match.jobId
+        : active.claim.job.owner === match.owner
+    ) {
       active.abort.abort();
     }
   }
@@ -56,15 +71,16 @@ export class Worker {
   async cleanup(report: () => void): Promise<void> {
     for (const candidate of await this.repo.cleanup(this.now())) {
       try {
-        await this.repo.account(candidate.owner_id, { includeDeleted: true }, async (tx) => {
+        await this.repo.account(candidate.owner, { includeDeleted: true }, async (tx) => {
           // 退会は別トランザクションで既に確定済み。アカウントをロックしたまま R2 を空にし、
           // 全キーの削除成功後にだけ DB を削除する。R2 の部分失敗では次回の掃除対象を残す。
           if (tx.deleted) {
-            await this.assets.removeJob(candidate.job_id);
-            await tx.remove(candidate.job_id);
+            await this.assets.removeJob(candidate.jobId);
+            await tx.remove(candidate.jobId);
             return;
           }
-          const job = await tx.job(candidate.job_id);
+
+          const job = await tx.job(candidate.jobId);
           const time = this.now();
           if (job.status === "EXPIRED" && job.expiresAt <= time) {
             await this.assets.removeJob(job.id);
@@ -86,19 +102,22 @@ export class Worker {
           }
         });
       } catch (error) {
-        if (!(error instanceof HttpFailure && error.status === 404)) report();
+        if (!(error instanceof JobFailure && error.kind === "missing")) report();
       }
     }
   }
 
-  // 時刻が到達した一件を取得し、アカウントロック内で期限付き実行権を発行する。
+  // 実行予定時刻に達した候補のうち、アカウントロック内で取得できた実行権を返す。
+  // 競合で候補が削除されていたときは次へ進み、他の保存障害は呼び出し元へ伝える。
   private async claim(): Promise<Claim | undefined> {
     for (const candidate of await this.repo.work(this.now())) {
       try {
-        const claim = await this.repo.account(candidate.owner_id, {}, async (tx) => {
-          const job = await tx.job(candidate.job_id);
+        const claim = await this.repo.account(candidate.owner, {}, async (tx) => {
+          const job = await tx.job(candidate.jobId);
           const time = this.now();
           if (job.expiresAt <= time || job.workAt === null || job.workAt > time) return;
+
+          // 一覧取得後の更新を見直した上で、現在の試行だけが使える新しい実行権を割り当てる。
           const lease = randomUUID();
           const page = job.status === "PREPARING" ? undefined : claimPage(job, lease, time);
           if (job.status === "PREPARING") {
@@ -115,21 +134,24 @@ export class Worker {
             }
           }
 
+          // 実行権を先に永続化し、保存が失敗した試行では上流を呼ばない。
           job.revision += 1;
           await tx.save(job);
           if (page || (job.status === "PREPARING" && job.prepareLease === lease)) return { job, lease, page };
         });
         if (claim) return claim;
       } catch (error) {
-        if (!(error instanceof HttpFailure && error.status === 404)) throw error;
+        if (!(error instanceof JobFailure && error.kind === "missing")) throw error;
       }
     }
   }
 
-  // 重い画像検証はトランザクション外で行い、現在の実行権にだけ書き込みを許可する。
+  // 準備の実行権と中断信号を受け、検証した候補または準備の失敗を確定する。
+  // 現在の実行権が有効な場合だけ書き戻す。再試行可能な失敗は期限付きで再予約する。
   private async prepare(claim: Claim, signal: AbortSignal): Promise<void> {
     let prepared: Awaited<ReturnType<typeof prepareInput>> | undefined;
     let error: Failure | undefined;
+    // 画像の取得・検証をロック外で済ませ、アカウントの他の状態確認を待たせない。
     try {
       prepared = await prepareInput(claim.job, this.assets, this.links, signal);
       if (prepared.candidates.length === 0) error = { code: "INVALID_IMAGE", stage: "VALIDATE", retryable: false };
@@ -138,9 +160,15 @@ export class Worker {
     }
     if (signal.aborted) return;
 
+    // 中断できなかった外部 I/O の結果も、保存時の状態と実行権で再確認する。
     await this.complete(claim, async (job, time) => {
-      if (job.status !== "PREPARING" || job.prepareLease !== claim.lease ||
-          job.workAt === null || job.workAt <= time) return false;
+      if (
+        job.status !== "PREPARING" ||
+        job.prepareLease !== claim.lease ||
+        job.workAt === null ||
+        job.workAt <= time
+      ) return false;
+
       job.prepareLease = undefined;
       if (error?.retryable && job.prepareAttempts < ATTEMPT_LIMIT) {
         job.workAt = time + retryDelay(job.prepareAttempts);
@@ -162,13 +190,16 @@ export class Worker {
     });
   }
 
-  // 対象ページの原本だけを取得し、その一枚を OCR に送信する。
+  // 取得済みのページ実行権で原本一枚を OCR にかけ、現在の試行なら結果を保存する。
+  // 失敗はページ状態へ変換し、残り試行回数がある一時障害は再予約する。
   private async page(claim: Claim, claimed: Page, signal: AbortSignal): Promise<void> {
     const output: PageOutput = {};
+    // 原本の画像情報を確認し、送信直前の中断も反映する。
     try {
       const bytes = await this.readPage(claim.job, claimed, output, signal);
       const image = output.image ?? claimed.image;
       if (!image) throw new WorkFailure("INVALID_IMAGE", "VALIDATE");
+
       signal.throwIfAborted();
       output.result = await this.ocr.translate(bytes, image, claim.job.sourceLanguage, claim.job.targetLanguage, signal);
       output.failure = output.result.failure;
@@ -179,8 +210,13 @@ export class Worker {
 
     await this.complete(claim, async (job, time) => {
       const page = job.pages.find((item) => item.id === claimed.id);
-      if (!page || job.status !== "RUNNING" || page.state !== "RUNNING" || page.lease !== claim.lease ||
-          (page.leaseUntil ?? 0) <= time) return false;
+      if (
+        !page ||
+        job.status !== "RUNNING" ||
+        page.state !== "RUNNING" ||
+        page.lease !== claim.lease ||
+        (page.leaseUntil ?? 0) <= time
+      ) return false;
 
       // 古い実行権は上書きできない。異なる試行の OCR 結果は個別のオブジェクトへ保存する。
       if (output.bytes && output.image) {
@@ -193,6 +229,8 @@ export class Worker {
         await this.assets.write(job.id, object, "result", Buffer.from(JSON.stringify(output.result)));
         page.resultObject = object;
       }
+
+      // オブジェクトの保存が済んでから実行権を解放し、再試行または完了状態を確定する。
       page.lease = undefined;
       page.leaseUntil = undefined;
       page.failure = output.failure;
@@ -215,6 +253,8 @@ export class Worker {
       return bytes;
     }
     if (!page.sourcePath) throw new WorkFailure("INVALID_IMAGE", "VALIDATE");
+
+    // 原本が未保存のリンクだけ取得する。実画像を検証して累積予算を確認した後で、保存用出力に入れる。
     const bytes = await this.links.acquire(page.sourcePath, signal);
     const image = await imageInfo(bytes);
     const otherPixels = job.pages.reduce((sum, item) => sum + (item.image ? item.image.widthPx * item.image.heightPx : 0),
@@ -222,6 +262,7 @@ export class Worker {
     if (otherPixels + image.widthPx * image.heightPx > MAX_EPISODE_PIXELS) {
       throw new WorkFailure("INPUT_LIMIT_EXCEEDED", "VALIDATE");
     }
+
     output.image = image;
     output.bytes = bytes;
     return bytes;
@@ -231,14 +272,16 @@ export class Worker {
   private async complete(claim: Claim, write: (job: Job, time: number) => Promise<boolean>): Promise<void> {
     try {
       await this.repo.account(claim.job.owner, {}, async (tx) => {
+        // 所有者とジョブをロックしてから現在時刻を取り、期限内に同じリースで処理した結果だけを書き戻す。
         const job = await tx.job(claim.job.id);
         const time = this.now();
         if (job.expiresAt <= time || !await write(job, time)) return;
+
         job.revision += 1;
         await tx.save(job);
       });
     } catch (error) {
-      if (!(error instanceof HttpFailure && error.status === 404)) throw error;
+      if (!(error instanceof JobFailure && error.kind === "missing")) throw error;
     }
   }
 }
@@ -247,6 +290,8 @@ export class Worker {
 function claimPage(job: Job, lease: string, time: number): Page | undefined {
   if (job.status !== "QUEUED" && job.status !== "RUNNING") return;
   if (job.pages.some((page) => page.state === "RUNNING" && (page.leaseUntil ?? 0) > time)) return;
+
+  // 有効な実行権がないことを確かめ、対象ページを順に確認する。期限切れの試行枠が尽きたページは失敗で閉じる。
   for (const page of job.pages) {
     if (page.state !== "RUNNING" && (page.state !== "PENDING" || page.nextRun > time)) continue;
     if (page.attempt >= ATTEMPT_LIMIT) {
@@ -256,6 +301,8 @@ function claimPage(job: Job, lease: string, time: number): Page | undefined {
       page.leaseUntil = undefined;
       continue;
     }
+
+    // 失効時に再発見できるよう、当該リースとその期限をジョブの次回照会時刻まで同時に設定する。
     page.attempt += 1;
     page.lease = lease;
     page.leaseUntil = time + LEASE_DURATION;
@@ -273,6 +320,8 @@ function schedule(job: Job, time: number): void {
     .map((page) => page.state === "RUNNING" ? page.leaseUntil ?? time : Math.max(time, page.nextRun));
   job.workAt = next.length ? Math.min(...next) : null;
   if (job.workAt !== null) return;
+
+  // 待機・実行中がなくなって初めて終端状態を確定し、利用者向けの結果保管期限に切り替える。
   const ready = job.pages.filter((page) => page.state === "READY" || page.state === "NO_TEXT").length;
   job.status = ready === job.pages.length ? "SUCCEEDED" : ready === 0 ? "FAILED" : "PARTIAL_FAILED";
   job.expiresAt = time + RESULT_TTL;

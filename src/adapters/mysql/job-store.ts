@@ -1,22 +1,22 @@
 import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
-import { HttpFailure, type Job } from "./contracts.js";
+import { JobFailure, type Job } from "../../jobs/model.js";
+import type { AccountOptions, AccountTransaction, DeletionOperation, JobAddress, JobStore } from "../../jobs/job-store.js";
 
 type StateRow = RowDataPacket & { state_json: Job | string | null };
 type OwnerRow = RowDataPacket & {
   deleted_at: number | string | null; delete_operation_id: string | null; delete_requested_at: string | null;
 };
-export type DeletionOperation = { operationId: string; requestedAtUtc: string };
 type JobKey = RowDataPacket & { job_id: string; owner_id: string };
 type ReplayRow = RowDataPacket & { digest: string; job_id: string };
 
 /** MySQL/TiDB 互換の状態、実行時刻と冪等キーを、同じトランザクションで管理する。 */
-export class Repository {
+export class Repository implements JobStore {
   constructor(private readonly pool: Pool) {}
 
   /** 同じアカウントの操作を直列化し、退会済みアカウントへの書き戻しを防ぐ。 */
   async account<T>(
     owner: string,
-    options: { create?: boolean; includeDeleted?: boolean },
+    options: AccountOptions,
     action: (tx: AccountTransaction) => Promise<T>,
   ): Promise<T> {
     const connection = await this.pool.getConnection();
@@ -28,18 +28,20 @@ export class Repository {
           [owner],
         );
       }
+      // ジョブより先に所有者をロックし、通常の更新と退会に共通の直列化点を設ける。
       const [[row]] = await connection.execute<OwnerRow[]>(
         `SELECT deleted_at, delete_operation_id, delete_requested_at
          FROM webtoon_accounts WHERE owner_id = ? FOR UPDATE`, [owner],
       );
       if (!row || (row.deleted_at !== null && !options.includeDeleted)) {
-        throw new HttpFailure(404, "NOT_FOUND");
+        throw new JobFailure("missing", "NOT_FOUND");
       }
 
-      // アカウントを先にロックし、ジョブと退会処理のロック順序を統一する。
+      // 一覧には削除済みの行もあり得る。ロック中に読んだ退会情報を、許可された掃除処理へ同じ取引で渡す。
       const deletion = row.delete_operation_id && row.delete_requested_at
         ? { operationId: row.delete_operation_id, requestedAtUtc: row.delete_requested_at } : undefined;
-      const value = await action(new AccountTransaction(connection, owner, row.deleted_at !== null, deletion));
+      const value = await action(new MysqlAccountTransaction(connection, owner, row.deleted_at !== null, deletion));
+      // 呼び出し元に成功を返す前に変更を確定する。例外経路ではロールバックして接続をプールに戻す。
       await connection.commit();
       return value;
     } catch (error) {
@@ -50,35 +52,38 @@ export class Repository {
     }
   }
 
-  /** 署名を検証したアセット操作を正しいアカウントのトランザクションへ振り分ける。 */
+  /**
+   * 検証済みのジョブ ID から後でロックする所有者を返す。対象が無い場合は NOT_FOUND で失敗する。
+   * この検索はロックを取らないため、操作を許可する側はトランザクション内で状態を再確認する。
+   */
   async ownerOf(id: string): Promise<string> {
     const [[row]] = await this.pool.execute<JobKey[]>("SELECT owner_id FROM webtoon_jobs WHERE job_id = ?", [id]);
-    if (!row) throw new HttpFailure(404, "NOT_FOUND");
+    if (!row) throw new JobFailure("missing", "NOT_FOUND");
     return row.owner_id;
   }
 
   /** 最も早い処理予定から有効なジョブを調べる。実行権は行ロック中に取得する。 */
-  async work(now: number): Promise<JobKey[]> {
+  async work(now: number): Promise<JobAddress[]> {
     const [rows] = await this.pool.execute<JobKey[]>(
       `SELECT j.job_id, j.owner_id FROM webtoon_jobs j JOIN webtoon_accounts a USING (owner_id)
        WHERE j.work_at <= ? AND j.expires_at > ? AND a.deleted_at IS NULL
        ORDER BY j.work_at, j.job_id LIMIT 16`, [now, now],
     );
-    return rows;
+    return rows.map(({ job_id, owner_id }) => ({ jobId: job_id, owner: owner_id }));
   }
 
   /** 有効期限または退会によって削除対象になったジョブを取得する。 */
-  async cleanup(now: number): Promise<JobKey[]> {
+  async cleanup(now: number): Promise<JobAddress[]> {
     const [rows] = await this.pool.execute<JobKey[]>(
       `SELECT job_id, owner_id FROM webtoon_jobs WHERE expires_at <= ?
        ORDER BY expires_at, job_id LIMIT 16`, [now],
     );
-    return rows;
+    return rows.map(({ job_id, owner_id }) => ({ jobId: job_id, owner: owner_id }));
   }
 }
 
 /** 採番された一つのアカウントをロックしている間だけ有効なトランザクション。 */
-export class AccountTransaction {
+class MysqlAccountTransaction implements AccountTransaction {
   constructor(
     private readonly connection: PoolConnection,
     private readonly owner: string,
@@ -86,12 +91,17 @@ export class AccountTransaction {
     readonly deletion?: DeletionOperation,
   ) {}
 
-  /** 所有者のジョブだけを取得する。 */
+  /**
+   * このトランザクションの所有者に属するジョブの行をロックして復元する。
+   * 行や状態 JSON が無い場合は NOT_FOUND で失敗する。返す状態は同じ所有者の更新判断に使える。
+   */
   async job(id: string): Promise<Job> {
     const [[row]] = await this.connection.execute<StateRow[]>(
       "SELECT state_json FROM webtoon_jobs WHERE owner_id = ? AND job_id = ? FOR UPDATE", [this.owner, id],
     );
-    if (!row?.state_json) throw new HttpFailure(404, "NOT_FOUND");
+    if (!row?.state_json) throw new JobFailure("missing", "NOT_FOUND");
+
+    // ドライバーが解析済み JSON を返す場合はそのまま使い、文字列の場合だけ解析する。
     return typeof row.state_json === "string" ? JSON.parse(row.state_json) as Job : row.state_json;
   }
 
@@ -121,13 +131,18 @@ export class AccountTransaction {
     );
   }
 
-  /** 既存キーは同じ入力だけを再生する。異なる入力には競合エラーを返す。 */
+  /**
+   * 所有者と操作で絞った再送キーをロックして調べる。未登録なら undefined、同じ入力なら元のジョブ ID を返す。
+   * 登録済みキーのダイジェストが異なる場合は IDEMPOTENCY_CONFLICT で失敗し、二重実行を防ぐ。
+   */
   async replay(operation: string, key: string, digest: string): Promise<string | undefined> {
     const [[row]] = await this.connection.execute<ReplayRow[]>(
       `SELECT job_id, digest FROM webtoon_idempotency
        WHERE owner_id = ? AND operation = ? AND request_key = ? FOR UPDATE`, [this.owner, operation, key],
     );
-    if (row && row.digest !== digest) throw new HttpFailure(409, "IDEMPOTENCY_CONFLICT");
+
+    // 未使用と同じ入力の再送を区別してから、キーを別の入力に使い回す要求を拒否する。
+    if (row && row.digest !== digest) throw new JobFailure("conflict", "IDEMPOTENCY_CONFLICT");
     return row?.job_id;
   }
 
@@ -146,6 +161,7 @@ export class AccountTransaction {
       `UPDATE webtoon_accounts SET deleted_at = ?, delete_operation_id = ?, delete_requested_at = ?
        WHERE owner_id = ?`, [now, operation.operationId, operation.requestedAtUtc, this.owner],
     );
+    // 退会を記録した取引内で応答の再生を止め、オブジェクト清掃に必要な行だけを残す。
     await this.connection.execute("DELETE FROM webtoon_idempotency WHERE owner_id = ?", [this.owner]);
     await this.connection.execute(
       "UPDATE webtoon_jobs SET expires_at = LEAST(expires_at, ?), work_at = NULL, state_json = NULL WHERE owner_id = ?",

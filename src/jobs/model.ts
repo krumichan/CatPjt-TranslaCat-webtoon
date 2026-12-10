@@ -44,9 +44,13 @@ export type Job = {
   prepareLease?: string; prepareAttempts: number; failure?: Failure;
 };
 
-/** クライアントへ公開できる既定の失敗コードを保持する。 */
-export class HttpFailure extends Error {
-  constructor(readonly status: number, readonly code: string) {
+/** ジョブの失敗理由を保持し、HTTP の状態コードは公開アダプターで選ぶ。 */
+export type FailureKind = "invalid" | "unauthorized" | "missing" | "conflict" | "expired" |
+  "limit" | "unsupportedMedia" | "unsupported" | "quota" | "unavailable";
+
+/** 業務や保存で発生した公開可能な種類とコードを保持する。 */
+export class JobFailure extends Error {
+  constructor(readonly kind: FailureKind, readonly code: string) {
     super(code);
   }
 }

@@ -33,7 +33,9 @@ export function registerErrorResponses(app: FastifyInstance): void {
       : invalidSelection ? "INVALID_SELECTION" : badRequest ? "INVALID_REQUEST" : "TEMPORARILY_UNAVAILABLE";
 
     if (!(error instanceof JobFailure) && !badRequest) console.error("Unexpected webtoon REST operation failure");
-    return reply.code(status).send(envelope(status, errorBody(request, code)));
+    // 上限時だけ、認証済み所有者が開いているジョブを案内する。原本名や署名 URL は含めない。
+    const openJobIds = error instanceof JobFailure && error.kind === "quota" ? error.openJobIds : undefined;
+    return reply.code(status).send(envelope(status, { ...errorBody(request, code), openJobIds }));
   });
   app.setNotFoundHandler((request, reply) => {
     return reply.code(404).send(envelope(404, errorBody(request, "NOT_FOUND")));

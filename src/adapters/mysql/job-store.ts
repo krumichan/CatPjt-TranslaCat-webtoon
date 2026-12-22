@@ -105,14 +105,25 @@ class MysqlAccountTransaction implements AccountTransaction {
     return typeof row.state_json === "string" ? JSON.parse(row.state_json) as Job : row.state_json;
   }
 
-  /** 指定時刻に有効で、まだ処理の余地があるジョブの数を返す。 */
-  async openJobs(now: number): Promise<number> {
-    const [[row]] = await this.connection.execute<(RowDataPacket & { count: number })[]>(
-      `SELECT COUNT(*) AS count FROM webtoon_jobs WHERE owner_id = ? AND expires_at > ?
-       AND JSON_UNQUOTE(JSON_EXTRACT(state_json, '$.status'))
-       IN ('AWAITING_UPLOAD','PREPARING','READY','QUEUED','RUNNING')`, [this.owner, now],
+  /** 指定時刻に枠を使うジョブの ID だけを返す。所有者の再開先と上限判定を一致させる。 */
+  async openJobIds(now: number): Promise<string[]> {
+    // 署名の期限切れで不足分を送れなくなった下書きだけを枠から外す。
+    // 全原本の保存済みハッシュが揃えば、期限後でも prepare できるため引き続き数える。
+    const [rows] = await this.connection.execute<(RowDataPacket & { job_id: string })[]>(
+      `SELECT job_id FROM webtoon_jobs WHERE owner_id = ? AND expires_at > ?
+       AND (
+         JSON_UNQUOTE(JSON_EXTRACT(state_json, '$.status')) IN ('PREPARING','READY','QUEUED','RUNNING')
+         OR (
+           JSON_UNQUOTE(JSON_EXTRACT(state_json, '$.status')) = 'AWAITING_UPLOAD'
+           AND (
+             CAST(JSON_UNQUOTE(JSON_EXTRACT(state_json, '$.uploadExpiresAt')) AS UNSIGNED) > ?
+             OR COALESCE(JSON_LENGTH(JSON_EXTRACT(state_json, '$.inputs[*].sha256')), 0)
+               = JSON_LENGTH(JSON_EXTRACT(state_json, '$.inputs'))
+           )
+         )
+       ) ORDER BY expires_at, job_id`, [this.owner, now, now],
     );
-    return Number(row?.count ?? 0);
+    return rows.map((row) => row.job_id);
   }
 
   /** 新規ジョブとワーカーが照会する索引値を保存する。 */

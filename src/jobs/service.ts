@@ -75,7 +75,10 @@ export class Jobs {
   async change(owner: string, id: string, action: Action, key: string, body: unknown) {
     // 選択が必要なアクションだけ本文を解釈し、ジョブ ID と選択を再送判定に含める。
     const selection = action === "start" || action === "retry" ? readSelection(body) : undefined;
-    const digest = hash(JSON.stringify([id, selection]));
+    // 既存の取消と「未完了なら破棄」を区別し、通常の再送キーの指紋は変えない。
+    const discard = action === "cancel" ? record(body).ifIncomplete : undefined;
+    if (discard !== undefined && discard !== true) throw invalid("INVALID_REQUEST");
+    const digest = hash(JSON.stringify([id, discard ? { ifIncomplete: true } : selection]));
     return this.repo.account(owner, {}, async (tx) => {
       const time = this.now();
       const job = await this.active(tx, id, time);
@@ -84,7 +87,7 @@ export class Jobs {
 
       // 初回の操作だけ状態を変える。変更の成功後にリビジョンと受理キーを同じトランザクションで保存する。
       if (action === "prepare") this.prepare(job, time);
-      else if (action === "cancel") this.cancel(job, time);
+      else if (action === "cancel") this.cancel(job, time, discard === true);
       else if (action === "start") this.start(job, selection!, time);
       else await this.retry(tx, job, selection!, time);
 
@@ -195,7 +198,8 @@ export class Jobs {
 
   // 開いているジョブ数を、作成または再試行と同じアカウントロックで制限する。
   private async requireSlot(tx: AccountTransaction, time: number): Promise<void> {
-    if (await tx.openJobs(time) >= OPEN_LIMIT) throw new JobFailure("quota", "QUOTA_EXCEEDED");
+    const open = await tx.openJobIds(time);
+    if (open.length >= OPEN_LIMIT) throw new JobFailure("quota", "QUOTA_EXCEEDED", open);
   }
 
   // 全ファイルが確定した後だけ非同期準備を許可する。
@@ -222,8 +226,13 @@ export class Jobs {
   }
 
   // 既に確定した成果を保持し、以後のワーカーによる書き戻しを止める。
-  private cancel(job: Job, time: number): void {
+  private cancel(job: Job, time: number, discard: boolean): void {
     if (!OPEN_STATES.has(job.status)) throw conflict("STATE_CONFLICT");
+
+    // 最後の PUT と同じ所有者ロック内で再確認する。別の画面で完了した入力は破棄しない。
+    if (discard && (job.status !== "AWAITING_UPLOAD" || job.inputs.every((input) => input.sha256))) {
+      throw conflict("STATE_CONFLICT");
+    }
 
     job.status = "CANCELLED";
     job.workAt = null;
@@ -279,6 +288,7 @@ export class Jobs {
     return {
       jobId: job.id, sourceKind: job.sourceKind, sourceLanguage: job.sourceLanguage, targetLanguage: job.targetLanguage,
       status: job.status, revision: job.revision, expiresAt: iso(job.expiresAt), pages: job.pages.map(summary), counts,
+      uploadComplete: job.status === "AWAITING_UPLOAD" ? job.inputs.every((input) => !!input.sha256) : undefined,
       uploads, inputIssues: job.inputIssues, failure: job.failure, attribution: job.attribution,
     };
   }

@@ -36,6 +36,7 @@ let app: ReturnType<typeof createApp>;
 
 type Page = { pageId: string; order: number; fileName: string; state: string; failure?: { code: string } };
 type Job = { jobId: string; revision: number; status: string; pages: Page[];
+  uploadComplete?: boolean;
   attribution?: { creator: string };
   uploads?: { url: string; headers: Record<string, string> }[] };
 
@@ -274,6 +275,65 @@ test("file preparation checks the uploaded image and account deletion revokes ti
   assert.deepEqual(await readdir(storageRoot), []);
   const deleted = await app.inject({ url: path, headers: auth(ACCOUNT) });
   assert.equal(deleted.statusCode, 404);
+});
+
+test("only expired incomplete uploads release slots, and a late restart preserves finished uploads", async () => {
+  // 同じ所有者で、全件受信・一部受信・未送信を含む四枠を同時刻に確保する。
+  const image = await png(12);
+  const source = {
+    kind: "FILES", files: [declaration("a.png", image, "image/png"), declaration("b.png", image, "image/png")],
+  };
+  const full = await create(OTHER, source, "full");
+  const partial = await create(OTHER, source, "partial");
+  await create(OTHER, source, "empty-a");
+  await create(OTHER, source, "empty-b");
+  assert.equal(full.uploadComplete, false);
+
+  // 管理 API と同じ所有者と鍵で実際の HTTP 境界を通す。
+  const mutate = (job: Job, action: string, key: string, payload?: object) => app.inject({
+    method: "POST", url: `${JOBS}/${job.jobId}/${action}`, headers: { ...auth(OTHER), "idempotency-key": key }, payload,
+  });
+  const attemptCreate = () => app.inject({
+    method: "POST", url: JOBS, headers: { ...auth(OTHER), "idempotency-key": "sixth" },
+    payload: { sourceLanguage: "ja", targetLanguage: "ko", source },
+  });
+  for (const ticket of [...full.uploads!, partial.uploads![0]!]) {
+    const response = await app.inject({ method: "PUT", url: ticket.url, headers: ticket.headers, payload: image });
+    assert.equal(response.statusCode, 204);
+  }
+
+  // 14 分時点は五件目まで受け付ける。最後の PUT が先に確定したタブを破棄しない。
+  time += 14 * MINUTE;
+  const newer = await create(OTHER, source, "fifth");
+  const blocked = await attemptCreate();
+  assert.equal(blocked.statusCode, 429);
+  assert.equal(blocked.json().body.openJobIds.length, 5);
+  assert.ok(blocked.json().body.openJobIds.includes(full.jobId));
+  assert.equal((await mutate(partial, "prepare", "wait")).json().body.errorCode, "UPLOAD_INCOMPLETE");
+  assert.equal((await mutate(full, "cancel", "late", { ifIncomplete: true })).statusCode, 409);
+
+  // 15 分ちょうどに古い未完了の三件だけを枠から外し、全件受信したジョブの準備は拒否しない。
+  time += MINUTE;
+  assert.equal((await mutate(partial, "prepare", "wait")).json().body.errorCode, "UPLOAD_TICKET_EXPIRED");
+  assert.equal((await attemptCreate()).statusCode, 201);
+  await create(OTHER, source, "seventh");
+  await create(OTHER, source, "eighth");
+  const count = () => repo.account(OTHER, {}, async (tx) => (await tx.openJobIds(time)).length);
+  assert.equal(await count(), 5);
+
+  // 16 分時点で準備済みの状態も守る。取消が先のときは後着 PUT を拒否し、次の入力に枠を返す。
+  time += MINUTE;
+  assert.equal((await mutate(full, "prepare", "proceed")).statusCode, 202);
+  assert.equal((await mutate(full, "cancel", "late", { ifIncomplete: true })).statusCode, 409);
+  const discard = () => mutate(newer, "cancel", "discard", { ifIncomplete: true });
+  assert.equal((await discard()).json().body.status, "CANCELLED");
+  assert.equal((await discard()).statusCode, 202);
+  const late = newer.uploads![0]!;
+  const response = await app.inject({ method: "PUT", url: late.url, headers: late.headers, payload: image });
+  assert.equal(response.statusCode, 409);
+  assert.equal(await count(), 4);
+  await create(OTHER, source, "replacement");
+  assert.equal(await count(), 5);
 });
 
 const auth = (owner: string) => ({ "x-webtoon-principal": owner, "x-webtoon-gateway-key": GATEWAY });

@@ -62,7 +62,7 @@ const jobView = {
     "pages", "counts", "inputIssues"],
   properties: {
     jobId: uuid, sourceKind: text, sourceLanguage: text, targetLanguage: text, status: text, revision: integer,
-    expiresAt: text, pages: { type: "array", items: summary }, failure,
+    expiresAt: text, uploadComplete: { type: "boolean" }, pages: { type: "array", items: summary }, failure,
     counts: { type: "object", properties: {
       pending: integer, running: integer, ready: integer, noText: integer, failed: integer, cancelled: integer,
     } },
@@ -105,7 +105,9 @@ export const deletionFrame = envelope({
   properties: { operationId: uuid, ownerId: text, status: text, complete: { type: "boolean" } },
 });
 export const errorFrames = {
-  "4xx": envelope({ type: "object", properties: { errorCode: text, path: text, trace: text } }),
+  "4xx": envelope({ type: "object", properties: {
+    errorCode: text, path: text, trace: text, openJobIds: { type: "array", items: uuid },
+  } }),
   "5xx": envelope({ type: "object", properties: { errorCode: text, path: text, trace: text } }),
 };
 export const readyFrame = {

@@ -20,7 +20,7 @@ async function start(): Promise<void> {
 
   // 開発・運用とも自動 DDL を行わない。既定の TiDB 設定は悲観トランザクションを前提にする。
   const pool = mysql.createPool({
-    uri: databaseUrl, connectionLimit: 10, ssl: ca ? { ca, rejectUnauthorized: true } : undefined,
+    uri: databaseUrl, connectionLimit: 10, ssl: ca ? { ca, rejectUnauthorized: true, verifyIdentity: true } : undefined,
   });
   const repo = new Repository(pool);
   const jobs = new Jobs(repo, assets, tickets, links);

@@ -9,7 +9,7 @@ export interface AccountTransaction {
   readonly deleted: boolean;
   readonly deletion?: DeletionOperation;
   job(id: string): Promise<Job>;
-  openJobs(now: number): Promise<number>;
+  openJobIds(now: number): Promise<string[]>;
   insert(job: Job): Promise<void>;
   save(job: Job): Promise<void>;
   replay(operation: string, key: string, digest: string): Promise<string | undefined>;

@@ -45,7 +45,9 @@ jobs:
         env:
           WEBTOON_TEST_DATABASE_URL: mysql://root:webtoon_isolated_fixture@127.0.0.1:${{ job.services.mysql.ports[3306] }}/webtoon_fixture
           WEBTOON_TEST_ROOT: ${{ runner.temp }}
+          FIXTURE_MYSQL: ${{ job.services.mysql.id }}
         run: |
           set -euo pipefail
+          docker exec -i -e MYSQL_PWD=webtoon_isolated_fixture "$FIXTURE_MYSQL" mysql -uroot webtoon_fixture < schema.sql
           node --test dist/test/upload-recovery.test.js
           npm test

@@ -50,7 +50,7 @@ export type FailureKind = "invalid" | "unauthorized" | "missing" | "conflict" | 
 
 /** 業務や保存で発生した公開可能な種類とコードを保持する。 */
 export class JobFailure extends Error {
-  constructor(readonly kind: FailureKind, readonly code: string) {
+  constructor(readonly kind: FailureKind, readonly code: string, readonly openJobIds?: string[]) {
     super(code);
   }
 }

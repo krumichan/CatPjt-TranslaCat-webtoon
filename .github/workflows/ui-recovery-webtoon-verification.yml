@@ -1,0 +1,51 @@
+name: Verify pinned Webtoon OCI candidate
+
+on:
+  push:
+    branches: [verify/ui-recovery-webtoon-20261222]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4.11
+        env:
+          MYSQL_ROOT_PASSWORD: webtoon_isolated_fixture
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: webtoon_fixture
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping --host 127.0.0.1"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+    env:
+      WEBTOON_RELEASE_SHA: 5f59e4f4fd6d89259123225c3fa1c752d2345f1b
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5f59e4f4fd6d89259123225c3fa1c752d2345f1b
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.24.0
+      - name: Verify exact candidate and compile
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$WEBTOON_RELEASE_SHA"
+          npm ci --ignore-scripts --include=dev --no-audit --no-fund
+          npm run build
+      - name: Verify upload recovery and MySQL contracts
+        env:
+          WEBTOON_TEST_DATABASE_URL: mysql://root:webtoon_isolated_fixture@127.0.0.1:${{ job.services.mysql.ports[3306] }}/webtoon_fixture
+          WEBTOON_TEST_ROOT: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          node --test dist/test/upload-recovery.test.js
+          npm test

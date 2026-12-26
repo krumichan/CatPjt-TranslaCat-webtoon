@@ -25,7 +25,14 @@ async function start(): Promise<void> {
   const repo = new Repository(pool);
   const jobs = new Jobs(repo, assets, tickets, links);
   const worker = new Worker(repo, assets, links, ocr);
-  const readiness = async () => { await pool.query("SELECT 1 FROM webtoon_jobs LIMIT 0"); };
+  // 書き込み予約の表が未適用なら、削除やアップロードを受け付ける前に止める。
+  const readiness = async () => {
+    await pool.query("SELECT 1 FROM webtoon_jobs LIMIT 0");
+    await pool.query(
+      `SELECT intent_id, job_id, revision, objects_json, started_at, discard_at,
+              multipart_scope, recover_at, fenced FROM webtoon_asset_writes LIMIT 0`,
+    );
+  };
   const app = createApp({ jobs, worker, resolvePrincipal: gatewayPrincipal(gatewayKey), lifecycleKey, allowedOrigins,
     readiness });
   // 必要な DB 表を読めることを確認してから待ち受ける。失敗時にはここまでに作った DB・アセット接続を閉じる。

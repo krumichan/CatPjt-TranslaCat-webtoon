@@ -2,14 +2,18 @@ import assert from "node:assert/strict";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
+import type { S3Client, DeleteObjectsCommand } from "@aws-sdk/client-s3";
 import mysql from "mysql2/promise";
 import { createApp } from "../src/app.js";
 import { gatewayPrincipal } from "../src/http/auth.js";
+import { R2Assets } from "../src/adapters/storage/r2-assets.js";
 import { PrivateAssets } from "../src/adapters/storage/private-assets.js";
 import { Tickets } from "../src/assets/tickets.js";
 import type { AssetStorage } from "../src/jobs/ports.js";
 import { JOBS, MINUTE } from "../src/jobs/model.js";
 import { EpisodeLinks, MIMI_EPISODE } from "../src/adapters/http/episode-links.js";
+import { recoverStoppedWrite } from "../src/jobs/asset-writes.js";
+import { fixtureReceipt } from "./write-receipt.js";
 import { Jobs } from "../src/jobs/service.js";
 import { OcrClient } from "../src/adapters/http/ocr-client.js";
 import { Repository } from "../src/adapters/mysql/job-store.js";
@@ -30,8 +34,10 @@ let pool: ReturnType<typeof mysql.createPool>;
 let mock: Awaited<ReturnType<typeof mockOcr>>;
 let assets: AssetStorage;
 let cleanupFailure = false;
+let pause: (name: string) => Promise<void> = async () => {};
 let repo: Repository;
 let worker: Worker;
+let peer: Worker;
 let app: ReturnType<typeof createApp>;
 
 type Page = { pageId: string; order: number; fileName: string; state: string; failure?: { code: string } };
@@ -48,15 +54,26 @@ before(async () => {
   assert.equal(db.pathname, "/webtoon_fixture");
   assert.ok(process.env.WEBTOON_TEST_ROOT, "Set WEBTOON_TEST_ROOT to the runner-owned result directory");
   storageRoot = await mkdtemp(join(resolve(process.env.WEBTOON_TEST_ROOT), "private-assets-"));
-  pool = mysql.createPool(db.toString());
+  // 一接続でもロック外の I/O と取消・退会が並行できることを検査する。
+  pool = mysql.createPool({ uri: db.toString(), connectionLimit: 1 });
   const filesystem = new PrivateAssets(storageRoot);
   assets = {
-    write: filesystem.write.bind(filesystem),
-    read: filesystem.read.bind(filesystem),
+    // 書き込みは保存前、読み取りはバイト取得後で保留し、実際の遅延応答を再現する。
+    async write(job, object, kind, bytes) {
+      await pause("write-" + kind);
+      await filesystem.write(job, object, kind, bytes);
+    },
+    async read(job, object, kind) {
+      const bytes = await filesystem.read(job, object, kind);
+      await pause("read-" + kind);
+      return bytes;
+    },
+    discard: filesystem.discard.bind(filesystem),
     /** Simulate one storage-side delete failure while SQL keeps the durable cleanup reservation. */
     async removeJob(id) {
       if (cleanupFailure) throw new Error("synthetic storage deletion failure");
 
+      await pause("remove");
       await filesystem.removeJob(id);
     },
   };
@@ -77,6 +94,7 @@ before(async () => {
   const tickets = new Tickets(PUBLIC, Buffer.from("synthetic-asset-key-fixture-0003"));
   const jobs = new Jobs(repo, assets, tickets, links, () => time);
   worker = new Worker(repo, assets, links, new OcrClient(mock.url, "mock-ocr-only"), () => time);
+  peer = new Worker(repo, assets, links, new OcrClient(mock.url, "mock-ocr-only"), () => time);
   app = createApp({
     jobs, worker, resolvePrincipal: gatewayPrincipal(Buffer.from(GATEWAY)), lifecycleKey: Buffer.from(LIFECYCLE),
     allowedOrigins: new Set([FRONTEND]),
@@ -227,6 +245,179 @@ test("approved link maintains DOM order and cancellation prevents a late result"
   assert.equal(requests.length, 2);
 });
 
+// 先頭の一件だけを停止する。タイムアウト時も解放し、ロック退行がテスト全体を停止させない。
+async function during<T>(operation: string, start: () => Promise<T>, concurrent: () => Promise<void>): Promise<T> {
+  let release!: () => void;
+  let entered!: () => void;
+  const blocked = new Promise<void>((resolve) => { entered = resolve; });
+  const resume = new Promise<void>((resolve) => { release = resolve; });
+  const previous = pause;
+  pause = async (name) => {
+    if (name !== operation) return previous(name);
+    pause = previous;
+    entered();
+    await resume;
+  };
+
+  // プールは一接続だけ。I/O 中に接続を占有すると競合側の SQL は完了できない。
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Blocked during " + operation)), 4_000);
+  });
+  const pending = start();
+  try {
+    await Promise.race([blocked, limit, pending.then(() => assert.fail("Missing " + operation))]);
+    const begin = performance.now();
+    await Promise.race([concurrent(), limit]);
+    console.log(JSON.stringify({ operation, concurrentMs: Math.ceil(performance.now() - begin) }));
+  } finally {
+    clearTimeout(timer);
+    pause = previous;
+    release();
+    await pending;
+  }
+  return pending;
+}
+
+// 正規チケットを再利用して異なる PUT を同じアップロード先へ送れるようにする。
+async function put(job: Job, payload: Buffer) {
+  const { url, headers } = job.uploads![0]!;
+  return app.inject({ method: "PUT", url, headers, payload });
+}
+
+test("racing uploads keep the committed bytes and cancelled preparation cannot publish", async () => {
+  const bytes = await png(15);
+  const job = await create(ACCOUNT, {
+    kind: "FILES", files: [declaration("race.png", bytes, "image/png")],
+  }, "race-create");
+  const path = `${JOBS}/${job.jobId}`;
+
+  // 後着の正規入力を先に確定し、遅れて戻った異なる内容がそれを破壊しないことを確かめる。
+  const late = await during("write-upload", () => put(job, Buffer.alloc(bytes.length)), async () => {
+    assert.equal((await put(job, bytes)).statusCode, 204);
+    assert.equal((await put(job, bytes)).statusCode, 204);
+    assert.equal((await get(path)).uploads![0]!.url, job.uploads![0]!.url);
+  });
+  assert.equal(late.statusCode, 409);
+  await worker.cleanup(() => assert.fail("upload discard"));
+  assert.equal((await readdir(join(storageRoot, job.jobId))).length, 1);
+
+  // 正規画像の準備中に取り消す。保存した候補だけが回収され、確定済み入力は残る。
+  await change(path, "prepare", "race-prepare");
+  await during("write-original", () => worker.tick(signal), async () => {
+    await change(path, "cancel", "race-cancel");
+  });
+  await worker.cleanup(() => assert.fail("original discard"));
+  const state = await get(path);
+  assert.equal(state.status, "CANCELLED");
+  assert.deepEqual(state.pages, []);
+  const files = await readdir(join(storageRoot, job.jobId));
+  assert.equal(files.length, 1);
+  assert.match(files[0]!, /\.upload$/);
+});
+
+test("late OCR and reads cannot cross cancellation, earlier success remains readable", async () => {
+  // 一枚目のみ確定し、二枚目の保存と一枚目の読み取りを同時に遅延させる。
+  const job = await create(ACCOUNT, { kind: "LINK", url: MIMI_EPISODE }, "ocr-race-create");
+  const path = `${JOBS}/${job.jobId}`;
+  await worker.tick(signal);
+  const ready = await get(path);
+  await change(path, "start", "ocr-race-start", {
+    revision: ready.revision, pageIds: ready.pages.map((p) => p.pageId),
+  });
+  await worker.tick(signal);
+  const url = `${path}/pages/${ready.pages[0]!.pageId}`;
+  const read = async () => app.inject({ url, headers: auth(ACCOUNT) });
+  const original = (await read()).json().body.originalURL;
+
+  // 取消はどの GET・PUT の再開も待たずに確定する。取消前の版を読み取った要求には応答を公開しない。
+  await during("write-result", () => worker.tick(signal), async () => {
+    const stale = await during("read-result", read, async () => {
+      const image = await during("read-original", async () => app.inject({ url: original }), async () => {
+        await change(path, "cancel", "ocr-race-cancel");
+      });
+      assert.equal(image.statusCode, 404);
+    });
+    assert.equal(stale.statusCode, 404);
+  });
+
+  // 未確定の二枚目の結果と原本のみ回収し、一枚目は新しい照会で読み取れる。
+  await worker.cleanup(() => assert.fail("OCR discard"));
+  assert.deepEqual((await get(path)).pages.map((p) => p.state), ["READY", "CANCELLED"]);
+  assert.equal((await read()).json().body.segments[0].translatedText, "시험");
+  assert.equal((await app.inject({ url: original })).statusCode, 200);
+  assert.equal((await readdir(join(storageRoot, job.jobId))).length, 2);
+});
+
+test("a late link PUT cannot replace the result of a newer worker lease", async () => {
+  // 一枚を選択し、最初のリースでの原本保存をブロックする。
+  const job = await create(ACCOUNT, { kind: "LINK", url: MIMI_EPISODE }, "lease-create");
+  const path = `${JOBS}/${job.jobId}`;
+  await worker.tick(signal);
+  const ready = await get(path);
+  const pageId = ready.pages[0]!.pageId;
+  await change(path, "start", "lease-start", { revision: ready.revision, pageIds: [pageId] });
+
+  // 旧ワーカーへ中断通知が届かなくても、別プロセス相当のワーカーが新しい版を確定できる。
+  let committed: string[] = [];
+  const folder = join(storageRoot, job.jobId);
+  await during("write-original", () => worker.tick(signal), async () => {
+    time += 2 * MINUTE;
+    await peer.tick(signal);
+    assert.equal((await get(path)).status, "SUCCEEDED");
+    committed = (await readdir(folder)).sort();
+    assert.equal(committed.length, 2);
+  });
+
+  // 旧試行のキーだけ回収する。確定した原本の URL、ハッシュと結果が読み出せることも確認する。
+  await worker.cleanup(() => assert.fail("stale lease cleanup"));
+  assert.deepEqual((await readdir(folder)).sort(), committed);
+  const page = await app.inject({ url: `${path}/pages/${pageId}`, headers: auth(ACCOUNT) });
+  assert.equal(page.json().body.segments[0].translatedText, "시험");
+  assert.equal((await app.inject({ url: page.json().body.originalURL })).statusCode, 200);
+});
+
+test("withdrawal fences late PUT, retries partial discard and waits for prefix verification", async () => {
+  const bytes = await png(17);
+  const job = await create("9111", {
+    kind: "FILES", files: [declaration("private.png", bytes, "image/png")],
+  }, "close-race-create");
+  const url = `/internal/v1/webtoon/accounts/9111/delete`;
+  const headers = { "x-webtoon-lifecycle-key": LIFECYCLE };
+  const operationId = "10000000-0000-0000-0000-000000000002";
+  const payload = { operationId, requestedAtUtc: "2026-12-25T00:00:00Z" };
+  const complete = async () => (await app.inject({ url: url + "?operationId=" + operationId, headers }))
+    .json().body.complete;
+
+  // PUT が進行中ならリース時間を過ぎても削除完了を返してはいけない。
+  const response = await during("write-upload", () => put(job, bytes), async () => {
+    assert.equal((await app.inject({ method: "POST", url, headers, payload })).statusCode, 202);
+    time += 3 * MINUTE;
+    await worker.cleanup(() => assert.fail("pending PUT must block purge"));
+    assert.equal(await complete(), false);
+  });
+  assert.equal(response.statusCode, 404);
+
+  // 回収失敗中と名前空間の最終消去中も状態照会ができ、空を確認するまで未完了のままとする。
+  let failures = 0;
+  const discard = assets.discard;
+  assets.discard = async () => { throw new Error("synthetic discard failure"); };
+  try {
+    await worker.cleanup(() => { failures += 1; });
+    assert.equal(failures, 1);
+    assert.equal(await complete(), false);
+  } finally {
+    assets.discard = discard;
+  }
+
+  time += MINUTE;
+  await during("remove", () => worker.cleanup(() => assert.fail("purge failed")), async () => {
+    assert.equal(await complete(), false);
+  });
+  assert.equal(await complete(), true);
+  assert.ok(!(await readdir(storageRoot)).includes(job.jobId));
+});
+
 test("file preparation checks the uploaded image and account deletion revokes tickets and purges storage", async () => {
   // 有効画像とサイズだけ正しい不正画像を同じ下書きに入れる。
   const data = await png(8);
@@ -334,6 +525,93 @@ test("only expired incomplete uploads release slots, and a late restart preserve
   assert.equal(await count(), 4);
   await create(OTHER, source, "replacement");
   assert.equal(await count(), 5);
+});
+
+test("uncertain PUT stays private, retry wins and expiry stays closed during storage failure", async () => {
+  // バイト保存後の応答喪失を再現する。ジョブは未確定のため再送で別キーを使う。
+  const owner = "9110";
+  const bytes = await png(19);
+  const job = await create(owner, {
+    kind: "FILES", files: [declaration("retry.png", bytes, "image/png")],
+  }, "ambiguous-create");
+  const path = `${JOBS}/${job.jobId}`;
+  const write = assets.write;
+  assets.write = async (...args) => {
+    await write(...args);
+    throw new Error("synthetic lost response");
+  };
+  try {
+    assert.ok((await put(job, bytes)).statusCode >= 500);
+  } finally {
+    assets.write = write;
+  }
+  assert.equal((await put(job, bytes)).statusCode, 204);
+  await worker.cleanup(() => assert.fail("unexpected early failure"));
+  assert.equal((await readdir(join(storageRoot, job.jobId))).length, 2);
+
+  // 時間だけでは消さない。ここでは最初のファイル書き込みも完了したことを模擬側が確認済み。
+  time += MINUTE;
+  await worker.cleanup(() => assert.fail("unconfirmed discard"));
+  assert.equal((await readdir(join(storageRoot, job.jobId))).length, 2);
+  const receipt = await fixtureReceipt(pool, owner, job.jobId, { revision: job.revision });
+  assert.equal(await recoverStoppedWrite(repo, receipt.intent.id, async () => receipt, () => time), true);
+
+  // 証拠のある失敗キーだけを回収し、期限後は削除障害中も再公開しない。
+  await worker.cleanup(() => assert.fail("retry discard"));
+  assert.equal((await readdir(join(storageRoot, job.jobId))).length, 1);
+  time += 24 * 60 * MINUTE;
+  const status = async () => (await app.inject({ url: path, headers: auth(owner) })).statusCode;
+  cleanupFailure = true;
+  let failures = 0;
+  try {
+    await worker.cleanup(() => { failures += 1; });
+    assert.ok(failures > 0);
+    assert.equal(await status(), 410);
+  } finally {
+    cleanupFailure = false;
+  }
+
+  // 通常失効では削除確認から七日間 410 を保持し、その後に行を消す。
+  await worker.cleanup(() => assert.fail("expired prefix"));
+  assert.equal(await status(), 410);
+  assert.ok(!(await readdir(storageRoot)).includes(job.jobId));
+  time += 7 * 24 * 60 * MINUTE;
+  await worker.cleanup(() => assert.fail("expired tombstone"));
+  assert.equal(await status(), 404);
+});
+
+test("R2 discard limits deletion to the uncommitted keys and detects per-key errors", async () => {
+  // バケットへ接続せず、複数キー削除が HTTP 成功でも一部失敗を返す場合を再現する。
+  const job = "10000000-0000-0000-0000-000000000010";
+  const object = "10000000-0000-0000-0000-000000000011";
+  const client = {
+    async send(command: DeleteObjectsCommand) {
+      assert.deepEqual(command.input.Delete?.Objects, [{ Key: `webtoon/v1/${job}/${object}.result` }]);
+      return { Errors: [{ Code: "InternalError" }] };
+    },
+  } as unknown as S3Client;
+
+  // プレフィックス全体を消さず、回収記録を消さないよう例外で通知する。
+  const lookup = {
+    async send(command: { input: { Prefix?: string } }) {
+      return command.input.Prefix
+        ? { Contents: [{ Key: command.input.Prefix }] }
+        : { Metadata: { "write-id": object } };
+    },
+  } as unknown as S3Client;
+  const r2 = new R2Assets(client, "fixture", lookup, "fixture-account");
+  await assert.rejects(r2.discard(job, [
+    { object, kind: "result", uploadId: "fixture-upload", writeId: object },
+  ]), /discard is incomplete/);
+});
+
+test("R2 rejects legacy direct writes and unidentified discard requests", async () => {
+  const client = { send: async () => assert.fail("unexpected request") } as unknown as S3Client;
+  const r2 = new R2Assets(client, "fixture", client, "fixture-account");
+
+  // 旧形式に対し、識別子を推測して通常の PUT や削除を行ってはならない。
+  await assert.rejects(r2.write(), /reservation required/);
+  await assert.rejects(r2.discard("fixture", [{ object: "legacy", kind: "result" }]), /Missing multipart/);
 });
 
 const auth = (owner: string) => ({ "x-webtoon-principal": owner, "x-webtoon-gateway-key": GATEWAY });

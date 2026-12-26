@@ -1,8 +1,7 @@
-import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { UUID } from "../../jobs/model.js";
-import type { AssetKind, AssetStorage } from "../../jobs/ports.js";
+import { StoppedWriteError, type AssetKey, type AssetKind, type AssetStorage } from "../../jobs/ports.js";
 
 /** 非公開ディレクトリにジョブ単位で保存し、書き込み途中のデータを公開しない。 */
 export class PrivateAssets implements AssetStorage {
@@ -16,11 +15,21 @@ export class PrivateAssets implements AssetStorage {
     this.root = resolve(directory);
   }
 
-  /** ジョブ行をロックしてから呼び出し、同じボリュームで完全なデータのみ原子的に反映する。 */
+  /** 書き込み予約済みの一意なキーへ、同じボリュームで完全なデータのみ原子的に反映する。 */
   async write(job: string, object: string, kind: AssetKind, bytes: Buffer): Promise<void> {
+    // ローカル操作を最後まで await するため、例外後に同じ処理が rename を実行することはない。
+    try {
+      await this.replaceFile(job, object, kind, bytes);
+    } catch (error) {
+      throw new StoppedWriteError(error);
+    }
+  }
+
+  // 書き込みと一時ファイルの削除を順に完了させ、部分失敗の回収は予約経由で再試行する。
+  private async replaceFile(job: string, object: string, kind: AssetKind, bytes: Buffer): Promise<void> {
     const folder = this.folder(job);
     const destination = this.file(job, object, kind);
-    const pending = join(folder, randomUUID() + ".pending");
+    const pending = destination + ".pending";
     await mkdir(folder, { recursive: true, mode: 0o700 });
     // 同一ディレクトリの一時ファイルへ書き切ってから載せ替え、並行の読み取りに途中のデータを見せない。
     try {
@@ -37,6 +46,15 @@ export class PrivateAssets implements AssetStorage {
     return readFile(this.file(job, object, kind));
   }
 
+  /** 対象の試行が残した一時ファイルも消去し、公開中の別の原本には触れない。 */
+  async discard(job: string, keys: AssetKey[]): Promise<void> {
+    for (const { object, kind } of keys) {
+      const file = this.file(job, object, kind);
+      await rm(file, { force: true });
+      await rm(file + ".pending", { force: true });
+    }
+  }
+
   /** 期限または退会でアクセスを閉じたジョブのディレクトリを丸ごと削除する。 */
   removeJob(job: string): Promise<void> {
     return rm(this.folder(job), { recursive: true, force: true });
@@ -50,7 +68,9 @@ export class PrivateAssets implements AssetStorage {
 
   // パスにクライアントのファイル名を使用しない。
   private file(job: string, object: string, kind: AssetKind): string {
-    if (!UUID.test(object)) throw new Error("Invalid internal object ID");
+    if (!UUID.test(object) || !["upload", "original", "result"].includes(kind)) {
+      throw new Error("Invalid internal object key");
+    }
     return join(this.folder(job), `${object}.${kind}`);
   }
 }

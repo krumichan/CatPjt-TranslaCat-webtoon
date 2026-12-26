@@ -50,15 +50,25 @@ export function storage(): { assets: AssetStorage; close?: () => void } {
   }
 
   // アカウントとバケットを検証してから専用クライアントを作り、終了時に接続を破棄する処理を返す。
-  const client = new S3Client({
-    endpoint: `https://${account}.r2.cloudflarestorage.com`, region: "auto", forcePathStyle: true, maxAttempts: 2,
+  const options = {
+    endpoint: `https://${account}.r2.cloudflarestorage.com`, region: "auto", forcePathStyle: true,
     requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED",
     credentials: {
       accessKeyId: required("WEBTOON_R2_ACCESS_KEY_ID"),
       secretAccessKey: required("WEBTOON_R2_SECRET_ACCESS_KEY"),
     },
-  });
-  return { assets: new R2Assets(client, bucket), close: () => client.destroy() };
+  } as const;
+
+  // 作成応答の喪失で空の転送を増やさないよう書き込みは一度だけ送る。読み取りと削除は再試行できる。
+  const client = new S3Client({ ...options, maxAttempts: 2 });
+  const writer = new S3Client({ ...options, maxAttempts: 1 });
+  return {
+    assets: new R2Assets(client, bucket, writer, account),
+    close: () => {
+      writer.destroy();
+      client.destroy();
+    },
+  };
 }
 
 /** 起動前に接続先、バインド、アプリの各資格を検証する。 */

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { publishAssets, type AssetWrite } from "./asset-writes.js";
 import { hash } from "./asset-content.js";
 import { JobFailure, MINUTE, WorkFailure } from "./model.js";
 import type { EngineResult, Failure, ImageInfo, Job, Page } from "./model.js";
@@ -67,44 +68,89 @@ export class Worker {
     }
   }
 
-  /** アクセス失効済みのアセットを消去する。通常の期限切れには短期間 410 を維持する。 */
+  /** 未公開キーを先に回収し、進行中の PUT がない失効済みジョブだけを削除する。 */
   async cleanup(report: () => void): Promise<void> {
-    for (const candidate of await this.repo.cleanup(this.now())) {
-      try {
-        await this.repo.account(candidate.owner, { includeDeleted: true }, async (tx) => {
-          // 退会は別トランザクションで既に確定済み。アカウントをロックしたまま R2 を空にし、
-          // 全キーの削除成功後にだけ DB を削除する。R2 の部分失敗では次回の掃除対象を残す。
-          if (tx.deleted) {
-            await this.assets.removeJob(candidate.jobId);
-            await tx.remove(candidate.jobId);
-            return;
-          }
+    // 公開を先に遮断し、外部で全 ID の終了を確認してから所有者と公開参照を再検査する。
+    const multipart = this.assets.multipart;
+    if (multipart) {
+      for (const intent of await this.repo.claimMultipart(multipart.scope, this.now())) {
+        try {
+          await multipart.reconcile(intent.jobId, intent.keys);
+          const released = await this.repo.account(intent.owner, { includeDeleted: true },
+            (tx) => tx.releaseUnpublished(intent, this.now()));
+          if (!released) report();
+        } catch {
+          // 権限不足・識別子不一致・中断応答では予約と公開禁止を維持し、次の走査で再検査する。
+          report();
+        }
+      }
+    }
 
-          const job = await tx.job(candidate.jobId);
-          const time = this.now();
-          if (job.status === "EXPIRED" && job.expiresAt <= time) {
-            await this.assets.removeJob(job.id);
-            await tx.remove(job.id);
-          } else if (job.expiresAt <= time) {
-            // 通常期限も読み出しで先に検査される。削除中はロックが書き戻しを防ぎ、完了後のみ 410 を記録する。
-            await this.assets.removeJob(job.id);
-            job.status = "EXPIRED";
-            job.expiresAt = time + RESULT_TTL;
-            job.workAt = null;
-            job.inputs = [];
-            job.pages = [];
-            job.inputIssues = [];
-            job.sourceLink = undefined;
-            job.attribution = undefined;
-            job.failure = undefined;
-            job.prepareLease = undefined;
-            await tx.save(job);
-          }
-        });
+    // 部分失敗では全キーを次回も試す。別の試行が確定したキーはこの一覧に入らない。
+    for (const intent of await this.repo.discarded(this.now(), multipart?.scope)) {
+      try {
+        await this.assets.discard(intent.job, intent.keys);
+        await this.repo.settleDiscard(intent.id);
+      } catch {
+        report();
+        await this.repo.settleDiscard(intent.id, this.now() + MINUTE);
+      }
+    }
+
+    // 退会処理は JSON を消してもジョブ行を残す。全キー消去の成功まで完了を通知しない。
+    for (const { owner, jobId } of await this.repo.cleanup(this.now())) {
+      try {
+        await this.purge(owner, jobId);
       } catch (error) {
         if (!(error instanceof JobFailure && error.kind === "missing")) report();
       }
     }
+  }
+
+  // 失効を先に永続化してからロックを解放する。R2 障害時は同じ行を再走査できるようにする。
+  private async purge(owner: string, id: string): Promise<void> {
+    const options = { includeDeleted: true };
+    const plan = await this.repo.account(owner, options, async (tx) => {
+      if (!await tx.canPurge(id)) return;
+      if (tx.deleted) return { remove: true };
+
+      // 検索後に期限が延長された場合は一切削除しない。通常失効は削除待ちと 410 保持期間を区別する。
+      const job = await tx.job(id);
+      if (job.expiresAt > this.now()) return;
+      if (job.status === "EXPIRED") return { remove: !job.purgePending };
+
+      job.status = "EXPIRED";
+      job.purgePending = true;
+      job.workAt = null;
+      job.inputs = [];
+      job.pages = [];
+      job.inputIssues = [];
+      job.sourceLink = undefined;
+      job.attribution = undefined;
+      job.failure = undefined;
+      job.prepareLease = undefined;
+      job.revision += 1;
+      await tx.save(job);
+      return { remove: false };
+    });
+    if (!plan) return;
+
+    // R2 の一覧、削除と空の再確認はトランザクション外。途中の退会は次の取引で優先する。
+    await this.assets.removeJob(id);
+    await this.repo.account(owner, options, async (tx) => {
+      if (!await tx.canPurge(id)) return;
+      if (tx.deleted) return tx.remove(id);
+
+      // 他の清掃が先に終了した場合は 410 期間を延長したり、保持中の行を削除したりしない。
+      const job = await tx.job(id);
+      if (job.status !== "EXPIRED" || job.expiresAt > this.now()) return;
+      if (plan.remove && !job.purgePending) return tx.remove(id);
+      if (!job.purgePending) return;
+
+      job.purgePending = undefined;
+      job.expiresAt = this.now() + RESULT_TTL;
+      await tx.save(job);
+    });
   }
 
   // 実行予定時刻に達した候補のうち、アカウントロック内で取得できた実行権を返す。
@@ -160,25 +206,19 @@ export class Worker {
     }
     if (signal.aborted) return;
 
-    // 中断できなかった外部 I/O の結果も、保存時の状態と実行権で再確認する。
-    await this.complete(claim, async (job, time) => {
-      if (
-        job.status !== "PREPARING" ||
-        job.prepareLease !== claim.lease ||
-        job.workAt === null ||
-        job.workAt <= time
-      ) return false;
-
+    // prepareInput は試行ごとに新しいページと原本キーを採番する。全枚の保存後にだけ一覧を公開する。
+    const writes: AssetWrite[] = [];
+    for (const item of prepared?.candidates ?? []) {
+      if (item.bytes) writes.push({ object: item.page.objectId, kind: "original", bytes: item.bytes });
+    }
+    await this.complete(claim, signal, writes, (job, time) => {
       job.prepareLease = undefined;
       if (error?.retryable && job.prepareAttempts < ATTEMPT_LIMIT) {
         job.workAt = time + retryDelay(job.prepareAttempts);
-        return true;
+        return;
       }
 
-      // ファイルが完全に保存された後に候補を公開する。
-      for (const item of prepared?.candidates ?? []) {
-        if (item.bytes) await this.assets.write(job.id, item.page.objectId, "original", item.bytes);
-      }
+      // リースが有効な試行だけが候補順・入力エラー・帰属表示を一緒に確定する。
       job.pages = prepared?.candidates.map((item) => item.page) ?? [];
       job.inputIssues = prepared?.issues ?? [];
       job.attribution = prepared?.attribution;
@@ -186,7 +226,6 @@ export class Worker {
       job.status = error ? "FAILED" : "READY";
       job.workAt = null;
       if (error) job.expiresAt = time + RESULT_TTL;
-      return true;
     });
   }
 
@@ -208,27 +247,25 @@ export class Worker {
     }
     if (signal.aborted) return;
 
-    await this.complete(claim, async (job, time) => {
-      const page = job.pages.find((item) => item.id === claimed.id);
-      if (
-        !page ||
-        job.status !== "RUNNING" ||
-        page.state !== "RUNNING" ||
-        page.lease !== claim.lease ||
-        (page.leaseUntil ?? 0) <= time
-      ) return false;
+    // リンク原本も OCR 結果も試行単位で採番する。失効したリースの遅い PUT が次の成功を上書きしない。
+    const writes: AssetWrite[] = [];
+    const original = output.bytes && output.image ? { key: randomUUID(), digest: hash(output.bytes) } : undefined;
+    if (original && output.bytes) {
+      writes.push({ object: original.key, kind: "original", bytes: output.bytes });
+    }
+    const result = output.result ? randomUUID() : undefined;
+    if (result) {
+      writes.push({ object: result, kind: "result", bytes: Buffer.from(JSON.stringify(output.result)) });
+    }
 
-      // 古い実行権は上書きできない。異なる試行の OCR 結果は個別のオブジェクトへ保存する。
-      if (output.bytes && output.image) {
-        await this.assets.write(job.id, page.objectId, "original", output.bytes);
+    await this.complete(claim, signal, writes, (job, time) => {
+      const page = job.pages.find((item) => item.id === claimed.id)!;
+      if (original) {
+        page.objectId = original.key;
         page.image = output.image;
-        page.sha256 = hash(output.bytes);
+        page.sha256 = original.digest;
       }
-      if (output.result) {
-        const object = randomUUID();
-        await this.assets.write(job.id, object, "result", Buffer.from(JSON.stringify(output.result)));
-        page.resultObject = object;
-      }
+      if (result) page.resultObject = result;
 
       // オブジェクトの保存が済んでから実行権を解放し、再試行または完了状態を確定する。
       page.lease = undefined;
@@ -241,7 +278,6 @@ export class Worker {
         page.state = output.failure ? "FAILED" : output.result!.state;
       }
       schedule(job, time);
-      return true;
     });
   }
 
@@ -268,17 +304,32 @@ export class Worker {
     return bytes;
   }
 
-  // 失効・退会済みアカウントへの書き戻しを防ぎ、状態と revision を一緒に確定する。
-  private async complete(claim: Claim, write: (job: Job, time: number) => Promise<boolean>): Promise<void> {
+  // 予約時と公開時の両方で取得時の版とリースを照合する。退会済みの試行は再実行しない。
+  private async complete(
+    claim: Claim,
+    signal: AbortSignal,
+    writes: AssetWrite[],
+    apply: (job: Job, time: number) => void,
+  ): Promise<void> {
+    const { owner, id, revision, workAt } = claim.job;
     try {
-      await this.repo.account(claim.job.owner, {}, async (tx) => {
-        // 所有者とジョブをロックしてから現在時刻を取り、期限内に同じリースで処理した結果だけを書き戻す。
-        const job = await tx.job(claim.job.id);
-        const time = this.now();
-        if (job.expiresAt <= time || !await write(job, time)) return;
+      await publishAssets(this.repo, this.assets, {
+        owner, id, writes, signal, now: this.now, leaseUntil: workAt ?? 0,
+        authorize: (job, time) => {
+          if (signal.aborted || job.expiresAt <= time || job.revision !== revision) return false;
+          if (!claim.page) {
+            return job.status === "PREPARING" && job.prepareLease === claim.lease && (job.workAt ?? 0) > time;
+          }
 
-        job.revision += 1;
-        await tx.save(job);
+          // ページごとの再割り当てと取消も確認し、古い成功・失敗の両方を破棄する。
+          const page = job.pages.find((item) => item.id === claim.page!.id);
+          return job.status === "RUNNING" && page?.state === "RUNNING" &&
+            page.lease === claim.lease && (page.leaseUntil ?? 0) > time;
+        },
+        apply: (job, time) => {
+          apply(job, time);
+          job.revision += 1;
+        },
       });
     } catch (error) {
       if (!(error instanceof JobFailure && error.kind === "missing")) throw error;

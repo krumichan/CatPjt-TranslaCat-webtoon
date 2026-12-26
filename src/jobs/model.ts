@@ -22,7 +22,7 @@ export type Attribution = {
 };
 export type ImageInfo = { contentType: string; widthPx: number; heightPx: number };
 export type Input = { objectId: string; clientFileId: string; fileName: string; contentType: string; sizeBytes: number;
-  sha256?: string };
+  sha256?: string; ticketId?: string };
 export type Segment = {
   segmentId: string; readingOrder: number; sourceText: string; translatedText: string | null;
   polygon: number[][]; confidence: number | null; writingMode: string; needsReview: boolean;
@@ -41,7 +41,7 @@ export type Job = {
   id: string; owner: string; sourceKind: SourceKind; sourceLanguage: string; targetLanguage: string;
   sourceLink?: string; inputs: Input[]; inputIssues: InputIssue[]; attribution?: Attribution; pages: Page[];
   status: JobStatus; revision: number; expiresAt: number; uploadExpiresAt: number; workAt: number | null;
-  prepareLease?: string; prepareAttempts: number; failure?: Failure;
+  prepareLease?: string; prepareAttempts: number; failure?: Failure; purgePending?: boolean;
 };
 
 /** ジョブの失敗理由を保持し、HTTP の状態コードは公開アダプターで選ぶ。 */

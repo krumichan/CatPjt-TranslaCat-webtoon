@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { publishAssets } from "./asset-writes.js";
 import { hash, readResult } from "./asset-content.js";
 import { DAY, JobFailure, IDENTIFIER, IMAGE_TYPES, LANGUAGES, MAX_IMAGE, MAX_PAGES, MAX_UPLOAD, MINUTE, record, UUID } from "./model.js";
 import type { Input, Job, JobStatus, Page, PageState, SourceKind } from "./model.js";
@@ -10,7 +11,7 @@ const OPEN_LIMIT = 5;
 const OPEN_STATES = new Set<JobStatus>(["AWAITING_UPLOAD", "PREPARING", "READY", "QUEUED", "RUNNING"]);
 type Action = "prepare" | "start" | "cancel" | "retry";
 type Selection = { pageIds: string[]; revision: number };
-type Declaration = Omit<Input, "objectId" | "sha256">;
+type Declaration = Omit<Input, "objectId" | "ticketId" | "sha256">;
 
 /** ログイン中の所有者、署名付き原本、入力・実行状態を既存 REST DTO へ接続する。 */
 export class Jobs {
@@ -98,17 +99,25 @@ export class Jobs {
     });
   }
 
-  /** 所有者に、ページ原本の期限付き URL と確定した OCR 結果を返す。 */
-  page(owner: string, id: string, pageId: string) {
+  /** 確定した OCR 結果をロック外で読み、応答直前まで同じ版に属する場合だけ返す。 */
+  async page(owner: string, id: string, pageId: string) {
+    // 公開可能なページだけから読み取りキーを選ぶ。クライアントの指定で直接ストレージを引かない。
+    const snapshot = await this.repo.account(owner, {}, async (tx) => {
+      const job = await this.active(tx, id, this.now());
+      const page = job.pages.find((item) => item.id === pageId);
+      if (!page) throw missing();
+      return { revision: job.revision, object: page.resultObject };
+    });
+    const result = snapshot.object ? await readResult(this.assets, id, snapshot.object) : undefined;
+
+    // 退会・期限・選択変更・再試行を再検査し、別の版の結果と原本 URL を混ぜない。
     return this.repo.account(owner, {}, async (tx) => {
       const time = this.now();
       const job = await this.active(tx, id, time);
       const page = job.pages.find((item) => item.id === pageId);
-      if (!page) throw missing();
+      if (!page || job.revision !== snapshot.revision || page.resultObject !== snapshot.object) throw missing();
 
-      // 所有者とページを確認した後だけ、ジョブの期限より長く使えない原本 URL と確定済み OCR 結果を返す。
       const expires = Math.min(job.expiresAt, time + 5 * MINUTE);
-      const result = page.resultObject ? await readResult(this.assets, id, page.resultObject) : undefined;
       return {
         ...summary(page),
         originalURL: page.image ? this.tickets.issue("GET", id, page.objectId, expires) : undefined,
@@ -121,7 +130,7 @@ export class Jobs {
     });
   }
 
-  /** 署名、宣言サイズと完全な受信を確認してから非公開領域にアップロードを保存する。 */
+  /** 署名と宣言サイズを検査し、同じチケットの競合でも最初に確定した内容を保持する。 */
   async upload(id: string, object: string, query: Record<string, unknown>, type: string | undefined,
     body: AsyncIterable<Buffer>): Promise<void> {
     this.tickets.verify("PUT", id, object, query, this.now());
@@ -131,41 +140,53 @@ export class Jobs {
       return uploadInput(job, object, type).sizeBytes;
     });
 
-    // 遅い転送中は DB をロックしない。保存直前に期限と取消・退会を再検査する。
+    // 本文受信も保存もロックの外で行う。公開チケットと物理キーを分け、並行 PUT による上書きを防ぐ。
     const bytes = await readUpload(body, size);
     const sha256 = hash(bytes);
-    await this.repo.account(owner, {}, async (tx) => {
-      const time = this.now();
-      this.tickets.verify("PUT", id, object, query, time);
-      const job = await this.active(tx, id, time);
-      const input = uploadInput(job, object, type);
-      if (input.sha256 && input.sha256 !== sha256) throw conflict("UPLOAD_CONTENT_MISMATCH");
-      if (input.sha256 === sha256) return;
+    const key = randomUUID();
+    await publishAssets(this.repo, this.assets, {
+      owner, id, now: this.now, writes: [{ object: key, kind: "upload", bytes }],
+      authorize: (job, time) => {
+        this.tickets.verify("PUT", id, object, query, time);
+        if (job.status === "EXPIRED" || job.expiresAt <= time) throw new JobFailure("expired", "JOB_EXPIRED");
 
-      // 同じ内容なら完了済みとして応答し、初回は原本を保存してからハッシュを確定する。
-      await this.assets.write(id, object, "upload", bytes);
-      input.sha256 = sha256;
-      await tx.save(job);
+        const input = uploadInput(job, object, type);
+        if (input.sha256 && input.sha256 !== sha256) throw conflict("UPLOAD_CONTENT_MISMATCH");
+        return !input.sha256;
+      },
+      apply: (job) => {
+        // 旧データは objectId がチケットと保存先を兼ねる。確定後も同一 URL で再送できるようにする。
+        const input = uploadInput(job, object, type);
+        input.ticketId = object;
+        input.objectId = key;
+        input.sha256 = sha256;
+      },
     });
   }
 
-  /** 現在も有効な署名付き原本を、セッションを要求せずに返す。 */
+  /** 署名付き原本の取得前後に、チケット、所有者とジョブの版を検査する。 */
   async original(id: string, object: string, query: Record<string, unknown>) {
     this.tickets.verify("GET", id, object, query, this.now());
-    // 署名で照会を絞った後、所有者ロック内でチケットとジョブの期限を確認する。退会済みの所有者はロック取得時に拒否される。
     const owner = await this.repo.ownerOf(id);
-    return this.repo.account(owner, {}, async (tx) => {
+
+    // 退会済みの所有者は account が拒否する。ページ選択から外れた原本も返さない。
+    const inspect = () => this.repo.account(owner, {}, async (tx) => {
       const time = this.now();
       this.tickets.verify("GET", id, object, query, time);
       const job = await this.active(tx, id, time);
       const page = job.pages.find((item) => item.objectId === object && item.image);
       if (!page?.image) throw missing();
-
-      // 保存時のハッシュに一致した原本だけを MIME 型と一緒に返す。破損は未存在と区別する。
-      const bytes = await this.assets.read(id, object, "original");
-      if (hash(bytes) !== page.sha256) throw new JobFailure("unavailable", "TEMPORARILY_UNAVAILABLE");
-      return { type: page.image.contentType, bytes };
+      return { revision: job.revision, sha256: page.sha256, type: page.image.contentType };
     });
+
+    // 読み出しとハッシュ計算の間に取消・退会・期限切れが確定していないか再検査する。
+    const snapshot = await inspect();
+    const bytes = await this.assets.read(id, object, "original");
+    const digest = hash(bytes);
+    const current = await inspect();
+    if (snapshot.revision !== current.revision || snapshot.sha256 !== current.sha256) throw missing();
+    if (digest !== current.sha256) throw new JobFailure("unavailable", "TEMPORARILY_UNAVAILABLE");
+    return { type: current.type, bytes };
   }
 
   /** 退会イベント受領時にアクセスを遮断し、永続的な削除処理を予約する。 */
@@ -282,7 +303,7 @@ export class Jobs {
     const uploads = job.status === "AWAITING_UPLOAD" && job.uploadExpiresAt > time
       ? job.inputs.map((input) => ({
         clientFileId: input.clientFileId, method: "PUT",
-        url: this.tickets.issue("PUT", job.id, input.objectId, job.uploadExpiresAt),
+        url: this.tickets.issue("PUT", job.id, input.ticketId ?? input.objectId, job.uploadExpiresAt),
         headers: { "Content-Type": input.contentType }, expiresAt: iso(job.uploadExpiresAt),
       })) : undefined;
     return {
@@ -381,7 +402,7 @@ function uploadInput(job: Job, id: string, type: string | undefined): Input {
   if (job.status !== "AWAITING_UPLOAD") throw conflict("STATE_CONFLICT");
 
   // アップロードできる期間に限り、対象 ID と宣言された形式を照合する。
-  const input = job.inputs.find((item) => item.objectId === id);
+  const input = job.inputs.find((item) => (item.ticketId ?? item.objectId) === id);
   if (!input) throw missing();
   if (type !== input.contentType) throw new JobFailure("unsupportedMedia", "UNSUPPORTED_MEDIA_TYPE");
   return input;

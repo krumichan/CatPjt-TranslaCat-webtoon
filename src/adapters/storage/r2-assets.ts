@@ -1,20 +1,27 @@
-import { DeleteObjectsCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
+import { DeleteObjectsCommand, GetObjectCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
+import { R2Multipart } from "./r2-multipart.js";
 import type { S3Client } from "@aws-sdk/client-s3";
-import type { AssetKind, AssetStorage } from "../../jobs/ports.js";
+import type { AssetKey, AssetKind, AssetStorage } from "../../jobs/ports.js";
 import { MAX_IMAGE, MAX_UPLOAD, MIB, UUID } from "../../jobs/model.js";
 
 const PREFIX = "webtoon/v1/";
 
 /** R2 の専用非公開バケット内で、一つのジョブ名前空間だけを読み書きする。 */
 export class R2Assets implements AssetStorage {
-  constructor(private readonly client: S3Client, private readonly bucket: string) {}
+  readonly multipart: R2Multipart;
 
-  /** 全体の PUT に成功した場合だけ、呼び出し元が DB のアセット参照を確定できる。 */
-  async write(job: string, object: string, kind: AssetKind, bytes: Buffer): Promise<void> {
-    await this.client.send(new PutObjectCommand({
-      Bucket: this.bucket, Key: objectKey(job, object, kind), Body: bytes,
-      ContentType: "application/octet-stream", ContentLength: bytes.length,
-    }), { abortSignal: AbortSignal.timeout(30_000) });
+  constructor(
+    private readonly client: S3Client,
+    private readonly bucket: string,
+    writer: S3Client,
+    account: string,
+  ) {
+    this.multipart = new R2Multipart(writer, bucket, account, objectKey);
+  }
+
+  /** 永続化した uploadId を伴わない単一 PUT を拒否する。読み取りは従来のキーを維持する。 */
+  async write(): Promise<never> {
+    throw new Error("Multipart reservation required");
   }
 
   /** 種類別のバイト上限内でだけ非公開オブジェクトを読み取る。 */
@@ -57,6 +64,17 @@ export class R2Assets implements AssetStorage {
     }
   }
 
+  /** 非公開のまま終了した試行だけを削除する。一部失敗なら全キーを再試行対象に残す。 */
+  async discard(job: string, keys: AssetKey[]): Promise<void> {
+    const objects = await this.multipart.ownedObjects(job, keys);
+    if (!objects.length) return;
+
+    const deleted = await this.client.send(new DeleteObjectsCommand({
+      Bucket: this.bucket, Delete: { Objects: objects, Quiet: true },
+    }), { abortSignal: AbortSignal.timeout(35_000) });
+    if (deleted.Errors?.length) throw new Error("R2 discard is incomplete");
+  }
+
   /** 失効が確定してから同一ジョブのキーだけを消去し、空の再一覧で完了を証明する。 */
   async removeJob(job: string): Promise<void> {
     const prefix = jobPrefix(job);
@@ -92,6 +110,8 @@ function jobPrefix(job: string): string {
 
 // 表示ファイル名をオブジェクトキーへ埋め込まない。
 function objectKey(job: string, object: string, kind: AssetKind): string {
-  if (!UUID.test(object)) throw new Error("Invalid internal object ID");
+  if (!UUID.test(object) || !["upload", "original", "result"].includes(kind)) {
+    throw new Error("Invalid internal object key");
+  }
   return `${jobPrefix(job)}${object}.${kind}`;
 }

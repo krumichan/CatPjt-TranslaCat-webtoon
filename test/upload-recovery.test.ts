@@ -36,6 +36,7 @@ async function fixture(t: TestContext) {
     openJobIds: async () => [...rows.keys()],
     replay: async () => undefined,
     remember: async () => undefined,
+    reserve: unused, consume: unused, releaseUnpublished: unused, canPurge: unused,
     close: unused, hasJobs: unused, remove: unused,
   };
   const store: JobStore = {
@@ -43,11 +44,13 @@ async function fixture(t: TestContext) {
       assert.equal(id, owner);
       return run(tx);
     },
+    wakeMultipart: unused, claimMultipart: unused,
+    discarded: unused, settleDiscard: unused,
     work: unused, cleanup: unused, ownerOf: unused,
   };
   const jobs = new Jobs(
     store,
-    { write: unused, read: unused, removeJob: unused },
+    { write: unused, read: unused, discard: unused, removeJob: unused },
     { issue: () => "https://example.invalid/upload", verify: unused },
     { canonical: unused, prepare: unused, acquire: unused },
     () => now,

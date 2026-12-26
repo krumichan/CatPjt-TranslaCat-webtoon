@@ -73,8 +73,10 @@ export function storage(): { assets: AssetStorage; close?: () => void } {
 
 /** 起動前に接続先、バインド、アプリの各資格を検証する。 */
 export function readConfiguration() {
-  if (required("WEBTOON_OCR_EXECUTION") !== "dedicated") {
-    throw new Error("WEBTOON_OCR_EXECUTION must be dedicated");
+  // 明示的に切り離す場合だけ OCR の接続情報を不要とする。未設定や誤記は起動時に検出する。
+  const execution = required("WEBTOON_OCR_EXECUTION");
+  if (execution !== "dedicated" && execution !== "disabled") {
+    throw new Error("WEBTOON_OCR_EXECUTION must be dedicated or disabled");
   }
 
   const databaseUrl = required("WEBTOON_DATABASE_URL");
@@ -84,7 +86,12 @@ export function readConfiguration() {
   }
 
   const publicOrigin = origin(required("WEBTOON_PUBLIC_ORIGIN"), "WEBTOON_PUBLIC_ORIGIN");
-  const aiOrigin = origin(required("WEBTOON_AI_ORIGIN"), "WEBTOON_AI_ORIGIN", true);
+  const ai = execution === "dedicated" ? {
+    origin: origin(required("WEBTOON_AI_ORIGIN"), "WEBTOON_AI_ORIGIN", true),
+    key: required("WEBTOON_AI_API_KEY"),
+  } : undefined;
+
+  // 保管済みの原本と退会処理の認証は OCR の有無にかかわらず検証する。
   const gatewayKey = credential("WEBTOON_GATEWAY_KEY");
   const lifecycleKey = credential("WEBTOON_LIFECYCLE_KEY");
   const assetKey = credential("WEBTOON_ASSET_SIGNING_KEY");
@@ -99,6 +106,6 @@ export function readConfiguration() {
   const port = Number(process.env.WEBTOON_PORT ?? "3082");
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("Invalid WEBTOON_PORT");
 
-  return { databaseUrl, publicOrigin, aiOrigin, gatewayKey, lifecycleKey, assetKey, ca, allowedOrigins, approvedLinks,
-    port, host: process.env.WEBTOON_BIND ?? "127.0.0.1", aiKey: required("WEBTOON_AI_API_KEY") };
+  return { databaseUrl, publicOrigin, ai, gatewayKey, lifecycleKey, assetKey, ca, allowedOrigins, approvedLinks,
+    port, host: process.env.WEBTOON_BIND ?? "127.0.0.1" };
 }

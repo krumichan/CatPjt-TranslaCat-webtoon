@@ -85,10 +85,13 @@ export class Repository implements JobStore {
   }
 
   /** 最も早い処理予定から有効なジョブを調べる。実行権は行ロック中に取得する。 */
-  async work(now: number): Promise<JobAddress[]> {
+  async work(now: number, prepareOnly = false): Promise<JobAddress[]> {
+    // 休止中の古い OCR が先頭 16 件を占めても後続の準備を選べるようにする。外部入力は連結しない。
+    const filter = prepareOnly ? "AND JSON_UNQUOTE(JSON_EXTRACT(j.state_json, '$.status')) = 'PREPARING'" : "";
     const [rows] = await this.pool.execute<JobKey[]>(
       `SELECT j.job_id, j.owner_id FROM webtoon_jobs j JOIN webtoon_accounts a USING (owner_id)
        WHERE j.work_at <= ? AND j.expires_at > ? AND a.deleted_at IS NULL
+       ${filter}
        ORDER BY j.work_at, j.job_id LIMIT 16`, [now, now],
     );
     return rows.map(({ job_id, owner_id }) => ({ jobId: job_id, owner: owner_id }));

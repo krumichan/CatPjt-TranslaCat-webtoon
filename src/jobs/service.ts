@@ -21,6 +21,7 @@ export class Jobs {
     private readonly tickets: AssetTickets,
     private readonly links: EpisodeSource,
     private readonly now = Date.now,
+    private readonly ocrEnabled = true,
   ) {}
 
   /**
@@ -85,6 +86,11 @@ export class Jobs {
       const job = await this.active(tx, id, time);
       // 所有者と期限を確認した後に再送を扱い、一致する再送では状態を再度変更しない。
       if (await tx.replay(action, key, digest)) return this.view(job, time);
+
+      // 切り離し前に受理した再送は上で返す。新規の実行要求には枠も再送キーも消費しない。
+      if (!this.ocrEnabled && (action === "start" || action === "retry")) {
+        throw new JobFailure("unavailable", "TEMPORARILY_UNAVAILABLE");
+      }
 
       // 初回の操作だけ状態を変える。変更の成功後にリビジョンと受理キーを同じトランザクションで保存する。
       if (action === "prepare") this.prepare(job, time);

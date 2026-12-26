@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import type { S3Client, DeleteObjectsCommand } from "@aws-sdk/client-s3";
 import mysql from "mysql2/promise";
 import { createApp } from "../src/app.js";
+import { readConfiguration, storage } from "../src/config.js";
 import { gatewayPrincipal } from "../src/http/auth.js";
 import { R2Assets } from "../src/adapters/storage/r2-assets.js";
 import { PrivateAssets } from "../src/adapters/storage/private-assets.js";
@@ -642,3 +644,183 @@ async function change(path: string, action: string, key: string, payload?: objec
   });
   assert.equal(response.statusCode, status, response.body);
 }
+
+test("only explicit OCR detachment omits the provider and keeps all security settings mandatory", () => {
+  const saved = process.env;
+  try {
+    // 専用モードの接続情報の不足、設定漏れ、共有モードへの誤りはすべて拒否する。
+    process.env = {
+      WEBTOON_DATABASE_URL: "mysql://127.0.0.1/webtoon_fixture",
+      WEBTOON_PUBLIC_ORIGIN: PUBLIC.origin, WEBTOON_GATEWAY_KEY: GATEWAY,
+      WEBTOON_LIFECYCLE_KEY: LIFECYCLE, WEBTOON_ASSET_SIGNING_KEY: "synthetic-asset-key-fixture-0003",
+    };
+    assert.throws(() => readConfiguration(), /WEBTOON_OCR_EXECUTION/);
+    process.env.WEBTOON_OCR_EXECUTION = "shared";
+    assert.throws(() => readConfiguration(), /WEBTOON_OCR_EXECUTION/);
+    process.env.WEBTOON_OCR_EXECUTION = "dedicated";
+    assert.throws(() => readConfiguration(), /WEBTOON_AI_ORIGIN/);
+    process.env.WEBTOON_AI_ORIGIN = "http://127.0.0.1:3001";
+    assert.throws(() => readConfiguration(), /WEBTOON_AI_API_KEY/);
+    process.env.WEBTOON_AI_API_KEY = "fixture-only";
+    assert.equal(readConfiguration().ai?.origin.port, "3001");
+
+    // 休止中も認証鍵の重複と R2 設定漏れでは起動させない。
+    process.env.WEBTOON_OCR_EXECUTION = "disabled";
+    delete process.env.WEBTOON_AI_ORIGIN;
+    delete process.env.WEBTOON_AI_API_KEY;
+    assert.equal(readConfiguration().ai, undefined);
+    process.env.WEBTOON_ASSET_DRIVER = "r2";
+    assert.throws(() => storage(), /WEBTOON_R2_ACCOUNT_ID/);
+    process.env.WEBTOON_LIFECYCLE_KEY = GATEWAY;
+    assert.throws(() => readConfiguration(), /must differ/);
+  } finally {
+    process.env = saved;
+  }
+});
+
+// OCR を取り外したプロセスと専用ワーカーで同じ合成 DB と非公開ストレージを共有する。
+function detachedService() {
+  const links = new EpisodeLinks(new Set());
+  const tickets = new Tickets(PUBLIC, Buffer.from("synthetic-asset-key-fixture-0003"));
+  const jobs = new Jobs(repo, assets, tickets, links, () => time, false);
+  const paused = new Worker(repo, assets, links, undefined, () => time);
+  const server = createApp({
+    jobs, worker: paused, resolvePrincipal: gatewayPrincipal(Buffer.from(GATEWAY)),
+    lifecycleKey: Buffer.from(LIFECYCLE), allowedOrigins: new Set([FRONTEND]),
+    readiness: async () => { await pool.query("SELECT 1 FROM webtoon_asset_writes LIMIT 0"); },
+  });
+  return { server, paused, links };
+}
+
+test("detached OCR preserves preparation, replay, signed reads and erasure until a worker returns", async (t) => {
+  const owner = "9701";
+  const { server, paused } = detachedService();
+  t.after(() => server.close());
+  const bytes = await png(35);
+  const source = { kind: "FILES", files: [declaration("page.png", bytes, "image/png")] };
+  const draft = await create(owner, source, "detach-create");
+  const path = `${JOBS}/${draft.jobId}`;
+  const ticket = draft.uploads![0]!;
+  const read = async () => (await server.inject({ url: path, headers: auth(owner) })).json().body as Job;
+  const submit = (target: typeof app, action: string, key: string, payload?: object, user = owner) =>
+    target.inject({ method: "POST", url: path + "/" + action,
+      headers: { ...auth(user), "idempotency-key": key }, payload });
+
+  // OCR がなくてもアップロードと準備は完了する。新規開始は認証・所有者確認後、変更前に拒否する。
+  assert.equal((await server.inject({
+    method: "PUT", url: ticket.url, headers: ticket.headers, payload: bytes,
+  })).statusCode, 204);
+  assert.equal((await submit(server, "prepare", "prepare")).statusCode, 202);
+  await paused.tick(signal);
+  const ready = await read();
+  assert.equal(ready.status, "READY");
+  const pageId = ready.pages[0]!.pageId;
+  const selection = { revision: ready.revision, pageIds: [pageId] };
+  assert.equal((await submit(server, "start", "start", selection, OTHER)).statusCode, 404);
+  const blocked = await submit(server, "start", "start", selection);
+  assert.equal(blocked.statusCode, 503);
+  assert.equal(blocked.json().body.errorCode, "TEMPORARILY_UNAVAILABLE");
+  assert.equal((await read()).revision, ready.revision);
+
+  // 同じキーで再接続後に受理できる。受理済み要求の再送と休止中の tick は実行回数を消費しない。
+  assert.equal((await submit(app, "start", "start", selection)).statusCode, 202);
+  const queued = await read();
+  assert.equal((await submit(server, "start", "start", selection)).statusCode, 202);
+  await paused.tick(signal);
+  assert.deepEqual(await read(), queued);
+
+  // 一時失敗を上限まで再現し、休止中の再試行が失敗状態と再送キーを保持することを調べる。
+  mock.temporarilyFail.add(35);
+  try {
+    for (const delay of [0, 1_000, 2_000]) {
+      time += delay;
+      await worker.tick(signal);
+    }
+  } finally {
+    mock.temporarilyFail.delete(35);
+  }
+  const failed = await read();
+  assert.equal(failed.status, "FAILED");
+  const retry = { ...selection, revision: failed.revision };
+  assert.equal((await submit(server, "retry", "retry", retry)).statusCode, 503);
+  assert.deepEqual(await read(), failed);
+  assert.equal((await submit(app, "retry", "retry", retry)).statusCode, 202);
+  await worker.tick(signal);
+  assert.equal((await read()).status, "SUCCEEDED");
+
+  // 結果・署名付き原本を読める一方、退会後は発行済みチケットも失効し実体回収後だけ完了する。
+  const page = (await server.inject({ url: path + "/pages/" + pageId, headers: auth(owner) })).json().body;
+  assert.equal(page.segments[0].translatedText, "시험");
+  assert.equal((await server.inject({ url: page.originalURL })).statusCode, 200);
+  const url = `/internal/v1/webtoon/accounts/${owner}/delete`;
+  const payload = { operationId: randomUUID(), requestedAtUtc: "2026-12-26T00:00:00Z" };
+  const headers = { "x-webtoon-lifecycle-key": LIFECYCLE };
+  assert.equal((await server.inject({ method: "POST", url, payload })).statusCode, 404);
+  const closed = await server.inject({ method: "POST", url, payload, headers });
+  assert.equal(closed.statusCode, 202);
+  assert.equal(closed.json().body.complete, false);
+  assert.equal((await server.inject({ url: page.originalURL })).statusCode, 404);
+  await paused.cleanup(() => assert.fail("cleanup without OCR"));
+  const status = await server.inject({ url: url + "?operationId=" + payload.operationId, headers });
+  assert.equal(status.json().body.complete, true);
+  assert.ok(!(await readdir(storageRoot)).includes(draft.jobId));
+});
+
+test("preparation bypasses a full OCR queue and rechecks a stale candidate before claiming", async (t) => {
+  const owner = "9702";
+  const { server, paused, links } = detachedService();
+  t.after(() => server.close());
+
+  // 先頭 16 件を別の合成所有者の実行待ちにする。期限切れ実行権の再取得も休止中は禁止する。
+  const ids = Array.from({ length: 16 }, () => randomUUID());
+  await repo.account(owner, { create: true }, async (tx) => {
+    for (const id of ids) {
+      await tx.insert({
+        id, owner, sourceKind: "FILES", sourceLanguage: "ja", targetLanguage: "ko",
+        revision: 2, status: id === ids[0] ? "RUNNING" : "QUEUED", workAt: time - 1, expiresAt: time + MINUTE,
+        uploadExpiresAt: time, inputs: [], inputIssues: [], prepareAttempts: 1,
+        pages: [{ id: randomUUID(), objectId: randomUUID(), fileName: "q.png", order: 0,
+          state: id === ids[0] ? "RUNNING" : "PENDING", attempt: 1, nextRun: time - 1, leaseUntil: time - 1 }],
+      });
+    }
+  });
+  const first = (await repo.work(time))[0]!;
+  assert.equal(first.owner, owner);
+  assert.equal((await repo.work(time)).length, 16);
+
+  // 検索と取得の間に状態が変わった場合を、古い候補を返すストアで再現する。
+  class StaleRepository extends Repository {
+    // 一覧取得時のスナップショットを返し、取引内での再検査を独立に確認する。
+    override async work() { return [first]; }
+  }
+  const stale = new Worker(new StaleRepository(pool), assets, links, undefined, () => time);
+  await stale.tick(signal);
+  const unchanged = await repo.account(owner, {}, (tx) => tx.job(first.jobId));
+  assert.equal(unchanged.revision, 2);
+  assert.equal(unchanged.pages[0]!.attempt, 1);
+
+  // 通常の準備が SQL の件数制限で隠れず進行し、予約済み OCR の取消も利用できる。
+  const bytes = await png(37);
+  const files = [declaration("p.png", bytes, "image/png")];
+  const draft = await create("9703", { kind: "FILES", files }, "queue-create");
+  const ticket = draft.uploads![0]!;
+  assert.equal((await server.inject({
+    method: "PUT", url: ticket.url, headers: ticket.headers, payload: bytes,
+  })).statusCode, 204);
+  const path = JOBS + "/" + draft.jobId;
+  assert.equal((await server.inject({
+    method: "POST", url: path + "/prepare", headers: { ...auth("9703"), "idempotency-key": "prepare" },
+  })).statusCode, 202);
+  const eligible = await repo.work(time, true);
+  assert.ok(eligible.some((item) => item.jobId === draft.jobId));
+  assert.ok(eligible.every((item) => item.owner !== owner));
+  await paused.tick(signal);
+  const ready = await server.inject({ url: path, headers: auth("9703") });
+  assert.equal(ready.json().body.status, "READY");
+  const cancel = await server.inject({
+    method: "POST", url: `${JOBS}/${first.jobId}/cancel`,
+    headers: { ...auth(owner), "idempotency-key": "queue-cancel" },
+  });
+  assert.equal(cancel.statusCode, 202);
+  assert.equal(cancel.json().body.status, "CANCELLED");
+});

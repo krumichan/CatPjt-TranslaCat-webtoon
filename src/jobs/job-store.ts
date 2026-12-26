@@ -42,8 +42,8 @@ export interface JobStore {
   account<T>(owner: string, options: AccountOptions, action: (tx: AccountTransaction) => Promise<T>): Promise<T>;
   /** ロック前の所有者候補を得る。後続操作は取引内で有効性を検証する。 */
   ownerOf(id: string): Promise<string>;
-  /** 実行候補を予定順に返す。実行権は後続の取引で取得する。 */
-  work(now: number): Promise<JobAddress[]>;
+  /** 実行候補を予定順に返す。準備限定時は件数制限の前に絞り、実行権は後続の取引で取得する。 */
+  work(now: number, prepareOnly?: boolean): Promise<JobAddress[]>;
   /** 異常終了後の再走査を早める。時刻だけでは削除を許可しない。 */
   wakeMultipart(intent: WriteIntent, now: number): Promise<void>;
   /** 同じ保存先の対象を公開不能にした後でだけ、外部の終了照合に渡す。 */

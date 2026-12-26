@@ -11,19 +11,20 @@ import { Worker } from "./jobs/worker.js";
 
 // 必要なサービスだけを接続し、一プロセスに一つの専用ワーカーと後始末ループを起動する。
 async function start(): Promise<void> {
-  const { databaseUrl, publicOrigin, aiOrigin, gatewayKey, lifecycleKey, assetKey, ca, allowedOrigins,
-    approvedLinks, host, port, aiKey } = readConfiguration();
+  const { databaseUrl, publicOrigin, ai, gatewayKey, lifecycleKey, assetKey, ca, allowedOrigins,
+    approvedLinks, host, port } = readConfiguration();
   const { assets, close: closeStorage } = storage();
   const tickets = new Tickets(publicOrigin, assetKey);
   const links = new EpisodeLinks(approvedLinks);
-  const ocr = new OcrClient(aiOrigin, aiKey);
+  const ocr = ai ? new OcrClient(ai.origin, ai.key) : undefined;
 
   // 開発・運用とも自動 DDL を行わない。既定の TiDB 設定は悲観トランザクションを前提にする。
   const pool = mysql.createPool({
     uri: databaseUrl, connectionLimit: 10, ssl: ca ? { ca, rejectUnauthorized: true, verifyIdentity: true } : undefined,
   });
   const repo = new Repository(pool);
-  const jobs = new Jobs(repo, assets, tickets, links);
+  // 受付と実行で同じ接続判断を使う。切り離し中も準備・取消・資産の回収は継続する。
+  const jobs = new Jobs(repo, assets, tickets, links, Date.now, ocr !== undefined);
   const worker = new Worker(repo, assets, links, ocr);
   // 書き込み予約の表が未適用なら、削除やアップロードを受け付ける前に止める。
   const readiness = async () => {

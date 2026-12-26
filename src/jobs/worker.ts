@@ -22,7 +22,7 @@ export class Worker {
     private readonly repo: JobStore,
     private readonly assets: AssetStorage,
     private readonly links: EpisodeSource,
-    private readonly ocr: PageOcr,
+    private readonly ocr: PageOcr | undefined,
     private readonly now = Date.now,
   ) {}
 
@@ -156,12 +156,15 @@ export class Worker {
   // 実行予定時刻に達した候補のうち、アカウントロック内で取得できた実行権を返す。
   // 競合で候補が削除されていたときは次へ進み、他の保存障害は呼び出し元へ伝える。
   private async claim(): Promise<Claim | undefined> {
-    for (const candidate of await this.repo.work(this.now())) {
+    for (const candidate of await this.repo.work(this.now(), !this.ocr)) {
       try {
         const claim = await this.repo.account(candidate.owner, {}, async (tx) => {
           const job = await tx.job(candidate.jobId);
           const time = this.now();
           if (job.expiresAt <= time || job.workAt === null || job.workAt > time) return;
+
+          // 検索後に別のワーカーが準備を完了していても、休止中はページの試行回数と実行権に触れない。
+          if (!this.ocr && job.status !== "PREPARING") return;
 
           // 一覧取得後の更新を見直した上で、現在の試行だけが使える新しい実行権を割り当てる。
           const lease = randomUUID();
@@ -232,6 +235,7 @@ export class Worker {
   // 取得済みのページ実行権で原本一枚を OCR にかけ、現在の試行なら結果を保存する。
   // 失敗はページ状態へ変換し、残り試行回数がある一時障害は再予約する。
   private async page(claim: Claim, claimed: Page, signal: AbortSignal): Promise<void> {
+    if (!this.ocr) return;
     const output: PageOutput = {};
     // 原本の画像情報を確認し、送信直前の中断も反映する。
     try {
